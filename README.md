@@ -124,6 +124,20 @@ sudo apt install openssh-server python3 python3-venv git jq \
   alsa-utils sox python3-mido python3-rtmidi \
   docker.io docker-cli docker-compose        # optional: containerised agent workloads
 ```
+Device tools for agents (installed by hand; `bench run` and jobs use them):
+- **probe-rs** (probe-rs-tools 0.32.0: `probe-rs`, `cargo-flash`, `cargo-embed`): the
+  `x86_64-unknown-linux-gnu` release tarball from github.com/probe-rs/probe-rs, checksum checked,
+  binaries in `/usr/local/bin`; its udev rules from https://probe.rs/files/69-probe-rs.rules in
+  `/etc/udev/rules.d/`. probe-rs names an ST-Link/V2 with a different serial string than openocd
+  (`probe-rs list`); with one probe attached, `--probe` can be left out.
+- **FirmwareSender** (github.com/pingdynasty/FirmwareSender): the `FirmwareSender-ubuntu` build
+  artifact of the latest successful CI run on master (built on Ubuntu 20.04, runs on Debian 13), in
+  `/usr/local/bin`. The 2021 v0.2 release lacks newer options such as `-erase`.
+- **amidi** (alsa-utils) and **sox** from Debian. SendMIDI/ReceiveMIDI have no Linux releases and
+  are not needed: amidi covers sending and receiving.
+- Debian's `stlink-tools` udev rules make ST-Links world-writable (`MODE:="0666"`). Mask them with
+  copies of the same name in `/etc/udev/rules.d/` that set `MODE="0660", GROUP="plugdev"`.
+
 `install.sh` puts labgrid 26.1 into `~bench/labgrid-venv`, and Buildbot 4.3.0 (master, worker, web
 view) into `~bench/buildbot-venv`, both with pip. Footprint when idle: about 130 MB RAM and next to
 no CPU for Buildbot; about 150 MB disk for its environment.
