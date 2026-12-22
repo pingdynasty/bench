@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""hil-scan: discover DUTs + SWD probes on bench, pair probes to DUTs via STM32 UID,
+write /srv/hil/inventory.json and the labgrid exporter config, create labgrid places.
+Run as root (via hil-rescan.service). Never resets or halts targets (openocd examine + memory reads only)."""
+import json, os, re, subprocess, sys, time, pathlib, datetime, fcntl
+
+SYS = pathlib.Path("/sys/bus/usb/devices")
+INV = pathlib.Path("/srv/hil/inventory.json")
+WIRING = pathlib.Path("/srv/hil/wiring.json")   # static, hand-edited: analog connections keyed by DUT USB serial
+EXPORTER = pathlib.Path("/home/bench/labgrid/exporter.yaml")
+LGC = "/home/bench/labgrid-venv/bin/labgrid-client"
+LOCKDIR = pathlib.Path("/run/hil")
+
+DUT_IDS = {("1209", "dada"): "owl"}                     # vendor, product -> family
+STLINK_PIDS = {"3748", "374b", "374e", "374f", "3752", "3753", "3754"}
+SCOPE_IDS = {("1ab1", "0588"): "rigol-ds1000"}
+# STM32 DEV_ID -> (openocd target cfg, UID address)
+FAMILIES = {
+    **{d: ("target/stm32f4x.cfg", 0x1FFF7A10) for d in (0x413, 0x419, 0x421, 0x423, 0x431, 0x433, 0x434, 0x441, 0x458, 0x463)},
+    **{d: ("target/stm32f7x.cfg", 0x1FF0F420) for d in (0x449, 0x451, 0x452)},
+    **{d: ("target/stm32h7x.cfg", 0x1FF1E800) for d in (0x450, 0x480, 0x483)},
+    **{d: ("target/stm32l4x.cfg", 0x1FFF7590) for d in (0x415, 0x435, 0x461, 0x462, 0x464, 0x470, 0x471)},
+}
+
+def rd(p, default=""):
+    try: return p.read_text(errors="surrogateescape").strip()
+    except OSError: return default
+
+def udev_props(devnode):
+    out = subprocess.run(["udevadm", "info", "-q", "property", "-n", devnode], capture_output=True, text=True).stdout
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+
+def probe_serial(raw):
+    # ST-Link/V2 reports 12 raw bytes; sysfs shows them as latin-1-ish chars. Hex-encode those (what openocd expects).
+    if re.fullmatch(r"[0-9A-Za-z]+", raw): return raw
+    return "".join(f"{ord(c) & 0xFF:02X}" for c in raw)
+
+def owl_serial(uid):
+    u0, u1, u2 = uid
+    return f"{(u0 + u2) & 0xFFFFFFFF:08X}{u1 >> 16:04X}"
+
+def place_lock_owner(place):
+    r = subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", place, "show"], capture_output=True, text=True,
+                       env={"LG_COORDINATOR": "127.0.0.1:20408", "PATH": "/usr/bin:/bin"})
+    m = re.search(r"acquired:\s*(\S+)", r.stdout)
+    return m.group(1) if m and m.group(1) != "None" else None
+
+def read_target(serial):
+    """Return dict(dev_id, target_cfg, uid) for the target on this ST-Link, without reset/halt."""
+    tcl = ("init; set r {}; foreach a {0xE0042000 0x5C001000} {"
+           " if {![catch {set v [read_memory $a 32 1]}]} {lappend r $a [format 0x%08x [lindex $v 0]]} }; echo \"DEV $r\"; shutdown")
+    LOCKDIR.mkdir(exist_ok=True)
+    with open(LOCKDIR / f"probe-{serial}.lock", "w") as lf:
+        try: fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return {"busy": True}
+        out = subprocess.run(["openocd", "-f", "interface/stlink.cfg", "-c", f"adapter serial {serial}",
+                              "-c", "transport select hla_swd", "-f", "target/stm32f4x.cfg", "-c", tcl],
+                             capture_output=True, text=True, timeout=30).stderr
+        m = re.search(r"DEV (.*)", out)
+        if not m: return {"error": "no target" if "voltage" in out.lower() else "probe open failed"}
+        vals = m.group(1).split()
+        dev = None
+        for a, v in zip(vals[::2], vals[1::2]):
+            d = int(v, 16) & 0xFFF
+            if d in FAMILIES: dev = d; break
+        if dev is None: return {"error": f"unknown DEV_ID {vals}"}
+        cfg, uid_addr = FAMILIES[dev]
+        tcl2 = f"init; echo \"UID [read_memory {uid_addr:#x} 32 3]\"; shutdown"
+        out2 = subprocess.run(["openocd", "-f", "interface/stlink.cfg", "-c", f"adapter serial {serial}",
+                               "-c", "transport select hla_swd", "-f", cfg, "-c", tcl2],
+                              capture_output=True, text=True, timeout=30).stderr
+        m2 = re.search(r"UID (\S+) (\S+) (\S+)", out2)
+        uid = [int(x, 16) for x in m2.groups()] if m2 else None
+        return {"dev_id": f"{dev:#05x}", "target_cfg": cfg, "uid": uid}
+
+def main():
+    force_probe = "--probe" in sys.argv
+    old = json.loads(INV.read_text()) if INV.exists() else {}
+    old_probes = {p["serial"]: p for p in old.get("probes", [])}
+    duts, probes, scopes = [], [], []
+    alsa = {}
+    for card in pathlib.Path("/sys/class/sound").glob("card*"):
+        usbdev = card.resolve().parent          # .../3-4.3/3-4.3:1.0/sound/cardN -> 3-4.3
+        while usbdev.name in ("sound",) or ":" in usbdev.name: usbdev = usbdev.parent
+        alsa[usbdev.name] = (card.name[4:], rd(card / "id"))
+    midi = {}
+    out = subprocess.run(["amidi", "-l"], capture_output=True, text=True).stdout
+    for l in out.splitlines()[1:]:
+        f = l.split()
+        if len(f) >= 2: midi.setdefault(f[1].split(",")[0].replace("hw:", ""), f[1])
+    for d in sorted(SYS.iterdir()):
+        v, p = rd(d / "idVendor"), rd(d / "idProduct")
+        if not v: continue
+        devnode = f"/dev/bus/usb/{int(rd(d/'busnum')):03d}/{int(rd(d/'devnum')):03d}"
+        if (v, p) in DUT_IDS:
+            props = udev_props(devnode); ser = rd(d / "serial"); prod = rd(d / "product")
+            cardno, cardid = alsa.get(d.name, (None, None))
+            duts.append({"family": DUT_IDS[(v, p)], "product": prod, "serial": ser, "usb": d.name,
+                         "id_path": props.get("ID_PATH"), "alsa_card": cardid,
+                         "alsa_dev": f"hw:CARD={cardid}" if cardid else None,
+                         "midi": midi.get(cardno) if cardno else None,
+                         "place": f"{prod.lower()}-{ser[-4:].lower()}"})
+        elif v == "0483" and p in STLINK_PIDS:
+            props = udev_props(devnode); ser = probe_serial(rd(d / "serial"))
+            pr = {"type": "stlink", "serial": ser, "usb": d.name, "id_path": props.get("ID_PATH"),
+                  "product": rd(d / "product")}
+            prev = old_probes.get(ser)
+            if prev and not force_probe and prev.get("id_path") == pr["id_path"] and prev.get("uid"):
+                pr.update({k: prev[k] for k in ("dev_id", "target_cfg", "uid") if k in prev})
+            else:
+                pr.update(read_target(ser))
+            probes.append(pr)
+        elif (v, p) in SCOPE_IDS:
+            props = udev_props(devnode); ser = rd(d / "serial")
+            scopes.append({"model": SCOPE_IDS[(v, p)], "serial": ser, "usb": d.name, "id_path": props.get("ID_PATH"),
+                           "place": f"scope-{ser[-4:].lower()}"})
+    wiring = json.loads(WIRING.read_text()) if WIRING.exists() else {}
+    for x in duts:
+        w = wiring.get(x["serial"])
+        if w: x["analog"] = w
+    # pair probes -> DUTs by STM32 UID derived serial
+    by_serial = {x["serial"]: x for x in duts}
+    for pr in probes:
+        pr["target_serial"] = owl_serial(pr["uid"]) if pr.get("uid") else None
+        dut = by_serial.get(pr["target_serial"])
+        if dut:
+            dut["probe"] = {k: pr[k] for k in ("serial", "id_path", "target_cfg", "dev_id")}
+            pr["place"] = dut["place"]
+        else:
+            pr["place"] = f"swd-{pr['serial'][-4:].lower()}"   # probe on an unknown/other target
+    inv = {"updated": datetime.datetime.now().isoformat(timespec="seconds"), "duts": duts, "probes": probes, "scopes": scopes}
+    INV.parent.mkdir(parents=True, exist_ok=True)
+    INV.write_text(json.dumps(inv, indent=2)); os.chown(INV, 1001, 1001) if os.geteuid() == 0 else None
+    # exporter config: one group per place
+    lines = ["{# GENERATED by hil-scan - do not edit (rescan: hil rescan) #}"]
+    groups = {}
+    for x in duts:
+        g = groups.setdefault(x["place"], {})
+        if x.get("alsa_card"): g["USBAudioInput"] = {"match": {"ID_SERIAL_SHORT": x["serial"]}}
+        if x.get("probe"): g["USBDebugger"] = {"match": {"ID_PATH": x["probe"]["id_path"]}}
+    for pr in probes:
+        if pr["place"].startswith("swd-"):
+            groups.setdefault(pr["place"], {})["USBDebugger"] = {"match": {"ID_PATH": pr["id_path"]}}
+    for s in scopes:
+        groups.setdefault(s["place"], {})["USBTMC"] = {"match": {"ID_PATH": s["id_path"]}}
+    for name, res in groups.items():
+        lines.append(f"{name}:\n  location: bench")
+        for rname, r in res.items():
+            m = ", ".join(f'{k}: "{v}"' for k, v in r["match"].items())
+            lines.append(f"  {rname}:\n    match: {{{m}}}")
+    text = "\n".join(lines) + "\n"
+    changed = not EXPORTER.exists() or EXPORTER.read_text() != text
+    if changed:
+        EXPORTER.write_text(text); os.chown(EXPORTER, 1001, 1001)
+    env = {"LG_COORDINATOR": "127.0.0.1:20408", "PATH": "/usr/bin:/bin"}
+    have = subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "places"], capture_output=True, text=True, env=env).stdout.split()
+    if changed or "--restart" in sys.argv:
+        subprocess.run(["systemctl", "restart", "labgrid-exporter"], check=False)
+    for name in groups:
+        if name not in have:
+            subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", name, "create"], env=env, capture_output=True)
+            subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", name, "add-match", f"bench/{name}/*"], env=env, capture_output=True)
+    print(json.dumps({"duts": [x["place"] for x in duts], "probes": [(p["serial"], p.get("place"), p.get("error")) for p in probes],
+                      "scopes": [s["place"] for s in scopes], "exporter_changed": changed}))
+
+if __name__ == "__main__":
+    main()

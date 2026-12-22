@@ -1,0 +1,1 @@
+bench ALL=(root) NOPASSWD: /usr/bin/systemctl start hil-rescan@quick.service, /usr/bin/systemctl start hil-rescan@probe.service

@@ -1,0 +1,4 @@
+# HIL bench: rescan when a DUT (OWL), ST-Link or Rigol scope is plugged/unplugged
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="1209/dada/*|483/3748/*|483/374b/*|483/374e/*|483/374f/*|483/3752/*|483/3753/*|1ab1/588/*", ACTION=="add|remove", RUN+="/usr/bin/systemctl --no-block start hil-rescan@quick.service"
+# Rigol USBTMC access for the service account
+SUBSYSTEM=="usb", ATTR{idVendor}=="1ab1", MODE="0660", GROUP="plugdev"

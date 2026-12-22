@@ -1,0 +1,11 @@
+[Unit]
+Description=labgrid coordinator (loopback only; remote clients use LG_PROXY over ssh)
+After=network.target
+[Service]
+User=bench
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bench/labgrid-venv/bin/labgrid-coordinator --listen 127.0.0.1:20408
+WorkingDirectory=/home/bench/labgrid
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

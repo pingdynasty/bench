@@ -1,0 +1,7 @@
+[Unit]
+Description=HIL bench device rescan (%i)
+After=labgrid-coordinator.service
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 3
+ExecStart=/bin/sh -c 'if [ "%i" = probe ]; then exec /usr/local/bin/hil-scan --probe; else exec /usr/local/bin/hil-scan; fi'

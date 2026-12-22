@@ -1,0 +1,13 @@
+[Unit]
+Description=labgrid exporter (isolated: resources only reachable via ssh forwards)
+After=labgrid-coordinator.service
+Wants=labgrid-coordinator.service
+[Service]
+User=bench
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bench/labgrid-venv/bin/labgrid-exporter --coordinator 127.0.0.1:20408 --isolated --hostname bench /home/bench/labgrid/exporter.yaml
+WorkingDirectory=/home/bench/labgrid
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""hil - HIL bench front end (runs on bench as user 'bench'; agents call it over ssh via the Mac 'bench' wrapper).
+
+  hil list [--json]                         DUTs, probes, scopes and who holds each place
+  hil run   [--wait S] PLACE -- CMD...      lock PLACE, run CMD on bench with HIL_* env, unlock
+  hil lock  [--wait S] PLACE                hold PLACE across several commands (until 'hil unlock')
+  hil unlock PLACE                          release a lock you hold
+  hil release --force PLACE                 break someone else's (stale) lock
+  hil env PLACE                             print the HIL_* variables for PLACE
+  hil flash PLACE FILE [--addr 0x08010000]  program via SWD (.elf/.hex carry addresses; .bin needs --addr), verify, reset
+  hil reset PLACE                           reset target via SWD
+  hil midi-send PLACE FILE.syx              send sysex file to the DUT's USB MIDI port
+  hil midi-dump PLACE SECONDS [OUT.syx]     capture MIDI from the DUT (hex to stdout, or raw to OUT)
+  hil record PLACE SECONDS OUT.wav [arecord args]   record the DUT's USB audio
+  hil play PLACE FILE.wav                   play FILE into the DUT's analog input (bench line out)
+  hil analog-record PLACE SECONDS OUT.wav   record the DUT's analog output (bench line in)
+  hil loop PLACE IN.wav OUT.wav [USB.wav]   play IN into the DUT while recording its analog out (+ optionally its USB audio)
+  hil rescan [--probe]                      re-discover devices (automatic on plug/unplug); --probe re-reads SWD targets
+Locking: every command that touches a place takes its lock for the duration unless you already hold it.
+Busy place -> exit 75 (or wait up to --wait seconds). Identity = $HIL_AGENT (set by the Mac wrapper).
+"""
+import json, os, re, signal, subprocess, sys, time, threading, fcntl, pathlib
+
+LGC = "/home/bench/labgrid-venv/bin/labgrid-client"
+INV = pathlib.Path("/srv/hil/inventory.json")
+WORK = pathlib.Path("/srv/hil/work")
+EX_BUSY, EX_USAGE, EX_NOPLACE = 75, 64, 66
+AGENT = re.sub(r"[^A-Za-z0-9_.@-]", "_", os.environ.get("HIL_AGENT", "local"))
+ME = f"agent/{AGENT}"
+ENV = {**os.environ, "LG_COORDINATOR": "127.0.0.1:20408", "LG_HOSTNAME": "agent", "LG_USERNAME": AGENT}
+
+def die(msg, code=1):
+    print(f"hil: {msg}", file=sys.stderr); sys.exit(code)
+
+def lgc(*args, check=False):
+    r = subprocess.run([LGC, *args], capture_output=True, text=True, env=ENV)
+    if check and r.returncode: die(f"labgrid-client {' '.join(args)}: {r.stderr.strip()}")
+    return r
+
+def inventory():
+    return json.loads(INV.read_text()) if INV.exists() else {"duts": [], "probes": [], "scopes": []}
+
+def places():
+    inv = inventory(); out = {}
+    for d in inv["duts"]: out[d["place"]] = {"kind": "dut", **d}
+    for p in inv["probes"]:
+        if p["place"] not in out: out[p["place"]] = {"kind": "swd", "probe": {k: p.get(k) for k in ("serial", "id_path", "target_cfg", "dev_id")}, **p}
+    for s in inv["scopes"]: out[s["place"]] = {"kind": "scope", **s}
+    return out
+
+def owner(place):
+    m = re.search(r"acquired:\s*(\S+)", lgc("-p", place, "show").stdout)
+    return None if not m or m.group(1) == "None" else m.group(1)
+
+def acquire(place, wait):
+    if place not in places(): die(f"unknown place '{place}' (see: hil list)", EX_NOPLACE)
+    if owner(place) == ME: return False          # already held by us: don't release afterwards
+    deadline = time.time() + (wait or 0)
+    while True:
+        r = lgc("-p", place, "acquire")
+        if r.returncode == 0: return True
+        cur = owner(place)
+        if cur == ME: return True
+        if time.time() >= deadline:
+            die(f"place '{place}' is busy (held by {cur})", EX_BUSY)
+        time.sleep(2)
+
+def release(place, force=False):
+    args = ["-p", place, "release"] + (["--kick"] if force else [])
+    lgc(*args)
+
+def hil_env(place):
+    p = places()[place]; e = {"HIL_PLACE": place, "HIL_KIND": p["kind"], "HIL_AGENT": AGENT}
+    w = WORK / AGENT; w.mkdir(parents=True, exist_ok=True); e["HIL_WORK"] = str(w)
+    for k, v in (("HIL_PRODUCT", p.get("product")), ("HIL_SERIAL", p.get("serial")), ("HIL_MIDI", p.get("midi")),
+                 ("HIL_ALSA", p.get("alsa_dev")), ("HIL_USB", p.get("usb"))):
+        if v: e[k] = v
+    an = p.get("analog") or {}
+    if an.get("out"): e["HIL_ANALOG_OUT"] = an["out"]
+    if an.get("in"): e["HIL_ANALOG_IN"] = an["in"]
+    pr = p.get("probe")
+    if pr:
+        e["HIL_PROBE_SERIAL"] = pr["serial"]; e["HIL_OPENOCD_TARGET"] = pr.get("target_cfg") or "target/stm32f4x.cfg"
+        e["HIL_OPENOCD"] = (f"openocd -f interface/stlink.cfg -c 'adapter serial {pr['serial']}' "
+                            f"-c 'transport select hla_swd' -f {e['HIL_OPENOCD_TARGET']}")
+    return e
+
+def run_locked(place, wait, cmd, extra_env=None):
+    got = acquire(place, wait)
+    env = {**os.environ, **hil_env(place), **(extra_env or {})}
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+    def watchdog():                               # ssh session gone -> stop and unlock
+        while proc.poll() is None:
+            if os.getppid() == 1:
+                os.killpg(proc.pid, signal.SIGTERM); break
+            time.sleep(2)
+    threading.Thread(target=watchdog, daemon=True).start()
+    def on_sig(s, f): os.killpg(proc.pid, signal.SIGTERM)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(s, on_sig)
+    try: rc = proc.wait()
+    finally:
+        if got: release(place)
+    return rc
+
+def probe_cmd(place, tcl):
+    e = hil_env(place)
+    if "HIL_OPENOCD" not in e: die(f"place '{place}' has no SWD probe attached")
+    lock = pathlib.Path("/run/hil"); lock.mkdir(exist_ok=True)
+    return ["flock", str(lock / f"probe-{e['HIL_PROBE_SERIAL']}.lock"), "sh", "-c", f"{e['HIL_OPENOCD']} -c \"{tcl}\""]
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"): print(__doc__); return 0
+    cmd, a = a[0], a[1:]
+    wait = 0
+    if a[:1] == ["--wait"]: wait = float(a[1]); a = a[2:]
+    if cmd == "list":
+        ps = places()
+        if "--json" in a: print(json.dumps({k: {**v, "owner": owner(k)} for k, v in ps.items()}, indent=2)); return 0
+        print(f"{'PLACE':22} {'KIND':6} {'DEVICE':14} {'SWD':4} {'MIDI':10} {'AUDIO':18} {'ANALOG':6} OWNER")
+        for k, v in sorted(ps.items()):
+            print(f"{k:22} {v['kind']:6} {(v.get('product') or v.get('model') or v.get('type') or ''):14} "
+                  f"{'yes' if v.get('probe') else '-':4} {(v.get('midi') or '-'):10} {(v.get('alsa_dev') or '-'):18} {'yes' if v.get('analog') else '-':6} {owner(k) or '-'}")
+        print(f"(inventory {inventory().get('updated')})"); return 0
+    if cmd == "rescan":
+        r = subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "start", "hil-rescan@" + ("probe" if "--probe" in a else "quick") + ".service"])
+        subprocess.run(["sh", "-c", "sleep 1; journalctl -q -u 'hil-rescan@*' -n 1 -o cat"]); return r.returncode
+    if not a: die("missing PLACE", EX_USAGE)
+    place, rest = a[0], a[1:]
+    if cmd == "env":
+        for k, v in hil_env(place).items(): print(f"export {k}='{v}'")
+        return 0
+    if cmd == "lock": acquire(place, wait); print(f"locked {place} as {ME}"); return 0
+    if cmd == "unlock":
+        if owner(place) != ME: die(f"you ({ME}) don't hold '{place}' (owner: {owner(place)})")
+        release(place); print(f"unlocked {place}"); return 0
+    if cmd == "release":
+        if "--force" not in rest: die("use: hil release --force PLACE", EX_USAGE)
+        print(f"breaking lock on {place} (was {owner(place)})"); release(place, force=True); return 0
+    if cmd == "run":
+        if "--" in rest: rest = rest[rest.index("--") + 1:]
+        if not rest: die("missing command after --", EX_USAGE)
+        return run_locked(place, wait, rest)
+    if cmd == "flash":
+        if not rest: die("missing FILE", EX_USAGE)
+        f = rest[0]; addr = rest[rest.index("--addr") + 1] if "--addr" in rest else ""
+        if f.endswith(".bin") and not addr: die(".bin needs --addr (e.g. OWL firmware is NOT at 0x08000000 - that's the bootloader)", EX_USAGE)
+        return run_locked(place, wait, probe_cmd(place, f"program {f} {addr} verify reset exit"))
+    if cmd == "reset":
+        return run_locked(place, wait, probe_cmd(place, "init; reset run; shutdown"))
+    if cmd == "midi-send":
+        if not rest: die("missing FILE.syx", EX_USAGE)
+        return run_locked(place, wait, ["sh", "-c", f'amidi -p "$HIL_MIDI" -s "{rest[0]}"'])
+    if cmd == "midi-dump":
+        secs = rest[0] if rest else "5"
+        tgt = f'-r "{rest[1]}"' if len(rest) > 1 else "-d"
+        return run_locked(place, wait, ["sh", "-c", f'amidi -p "$HIL_MIDI" {tgt} -t {secs}'])
+    if cmd == "record":
+        if len(rest) < 2: die("usage: hil record PLACE SECONDS OUT.wav [arecord args]", EX_USAGE)
+        extra = " ".join(rest[2:]) or "-f S16_LE -r 48000 -c 2"
+        return run_locked(place, wait, ["sh", "-c", f'arecord -q -D "plug$HIL_ALSA" {extra} -d {rest[0]} "{rest[1]}"'])
+    if cmd in ("play", "analog-record", "loop"):
+        e = hil_env(place)
+        if "HIL_ANALOG_OUT" not in e: die(f"place '{place}' has no analog wiring (see /srv/hil/wiring.json)")
+        if cmd == "play":
+            if not rest: die("missing FILE.wav", EX_USAGE)
+            return run_locked(place, wait, ["sh", "-c", f'aplay -q -D "$HIL_ANALOG_OUT" "{rest[0]}"'])
+        if cmd == "analog-record":
+            if len(rest) < 2: die("usage: hil analog-record PLACE SECONDS OUT.wav", EX_USAGE)
+            return run_locked(place, wait, ["sh", "-c", f'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d {rest[0]} "{rest[1]}"'])
+        if len(rest) < 2: die("usage: hil loop PLACE IN.wav OUT.wav [USB.wav]", EX_USAGE)
+        src, out = rest[0], rest[1]; usb = rest[2] if len(rest) > 2 else ""
+        script = (f'd=$(soxi -D "{src}"); d=$(awk -v d="$d" \'BEGIN{{printf "%d", d+1.5}}\'); '
+                  f'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d $d "{out}" & '
+                  + (f'arecord -q -D "plug$HIL_ALSA" -f S16_LE -r 48000 -c 2 -d $d "{usb}" & ' if usb else "")
+                  + f'sleep 0.5; aplay -q -D "$HIL_ANALOG_OUT" "{src}"; wait')
+        return run_locked(place, wait, ["sh", "-c", script])
+    die(f"unknown command '{cmd}' (hil help)", EX_USAGE)
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

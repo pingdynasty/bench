@@ -1,0 +1,69 @@
+#!/bin/bash
+# bench - Mac-side client for the HIL bench (Mac mini "bench", Debian + labgrid).
+# Agents: set BENCH_AGENT to a unique name per agent/session so locks show who holds what.
+#
+#   bench list                              places (DUTs / SWD probes / scopes) and lock owners
+#   bench run [--wait S] PLACE -- CMD...    run CMD on bench while holding PLACE (env: HIL_MIDI HIL_ALSA HIL_OPENOCD HIL_WORK ...)
+#   bench lock|unlock PLACE                 hold a place across several commands
+#   bench release --force PLACE             break a stale lock
+#   bench flash PLACE LOCALFILE [--addr A]  copy + program via SWD (+verify, reset)
+#   bench reset PLACE
+#   bench midi-send PLACE LOCAL.syx
+#   bench midi-dump PLACE SECONDS           hex dump of MIDI received from the DUT
+#   bench record PLACE SECONDS LOCAL.wav    record DUT USB audio, copy back
+#   bench play PLACE LOCAL.wav              play into the DUT's analog input
+#   bench analog-record PLACE SECONDS LOCAL.wav   record the DUT's analog output
+#   bench loop PLACE IN.wav OUT.wav [USB.wav]     play IN through the DUT, record analog out (+USB audio)
+#   bench put LOCALFILE...                  copy to bench work dir (prints remote paths)
+#   bench get REMOTEFILE [LOCALDIR]
+#   bench rescan [--probe]                  re-discover devices (automatic on plug/unplug)
+#   bench ssh                               shell on bench as 'bench'
+# Exit codes: 75 = place busy (retry later or use --wait), 66 = unknown place, 64 = usage.
+set -u
+HOST=${BENCH_HOST:-bench@bench.local}
+AGENT=${BENCH_AGENT:-$(whoami)@$(hostname -s)}
+AGENT=${AGENT//[^A-Za-z0-9_.@-]/_}
+WORK=/srv/hil/work/$AGENT
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
+SCP=(scp -q -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR)
+
+rcmd() { printf 'HIL_AGENT=%q /usr/local/bin/hil %s' "$AGENT" "$(printf '%q ' "$@")"; }
+remote() { exec "${SSH[@]}" "$HOST" "$(rcmd "$@")"; }          # exec: killing this wrapper drops the ssh -> bench unlocks
+RPID=""; trap '[ -n "$RPID" ] && kill "$RPID" 2>/dev/null' EXIT INT TERM HUP
+remote_wait() { "${SSH[@]}" "$HOST" "$(rcmd "$@")" & RPID=$!; wait "$RPID"; local rc=$?; RPID=""; return $rc; }
+put() { "${SSH[@]}" "$HOST" "mkdir -p $(printf %q "$WORK")" && "${SCP[@]}" "$@" "$HOST:$WORK/" && for f in "$@"; do echo "$WORK/$(basename "$f")"; done; }
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+  help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  put) put "$@" ;;
+  get) "${SCP[@]}" "$HOST:$1" "${2:-.}" ;;
+  ssh) exec "${SSH[@]/BatchMode=yes/BatchMode=no}" -t "$HOST" ;;
+  flash)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    place=$1 f=$2; shift 2
+    r=$(put "$f") || exit 1
+    remote flash ${w[@]+"${w[@]}"} "$place" "$r" "$@" ;;
+  midi-send)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    r=$(put "$2") || exit 1; remote midi-send ${w[@]+"${w[@]}"} "$1" "$r" ;;
+  record)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    place=$1 secs=$2 out=$3; shift 3
+    rf="$WORK/$(basename "$out")"
+    remote_wait record ${w[@]+"${w[@]}"} "$place" "$secs" "$rf" "$@" && "${SCP[@]}" "$HOST:$rf" "$out" ;;
+  play)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    r=$(put "$2") || exit 1; remote play ${w[@]+"${w[@]}"} "$1" "$r" ;;
+  analog-record)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    rf="$WORK/$(basename "$3")"
+    remote_wait analog-record ${w[@]+"${w[@]}"} "$1" "$2" "$rf" && "${SCP[@]}" "$HOST:$rf" "$3" ;;
+  loop)
+    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
+    place=$1 in=$2 out=$3 usb=${4:-}
+    r=$(put "$in") || exit 1
+    ro="$WORK/$(basename "$out")"; ru=""; [ -n "$usb" ] && ru="$WORK/$(basename "$usb")"
+    remote_wait loop ${w[@]+"${w[@]}"} "$place" "$r" "$ro" ${ru:+"$ru"} && "${SCP[@]}" "$HOST:$ro" "$out" && { [ -z "$usb" ] || "${SCP[@]}" "$HOST:$ru" "$usb"; } ;;
+  *) remote "$cmd" "$@" ;;
+esac
