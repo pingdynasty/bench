@@ -1,0 +1,7 @@
+[Unit]
+Description=bench: lapse idle session locks, clean up after dead holders, prune old jobs
+After=labgrid-coordinator.service
+[Service]
+Type=oneshot
+User=bench
+ExecStart=/usr/local/bin/hil reap

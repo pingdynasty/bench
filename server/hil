@@ -1,180 +1,829 @@
 #!/usr/bin/env python3
-"""hil - HIL bench front end (runs on bench as user 'bench'; agents call it over ssh via the Mac 'bench' wrapper).
+"""bench (server side). Agents and people call this through the `bench` client over ssh; on the bench
+host and inside jobs `bench` is this same program. Run `bench help` for the command reference."""
+import argparse, datetime, fcntl, json, math, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time
+import urllib.request, urllib.error
 
-  hil list [--json]                         DUTs, probes, scopes and who holds each place
-  hil run   [--wait S] PLACE -- CMD...      lock PLACE, run CMD on bench with HIL_* env, unlock
-  hil lock  [--wait S] PLACE                hold PLACE across several commands (until 'hil unlock')
-  hil unlock PLACE                          release a lock you hold
-  hil release --force PLACE                 break someone else's (stale) lock
-  hil env PLACE                             print the HIL_* variables for PLACE
-  hil flash PLACE FILE [--addr 0x08010000]  program via SWD (.elf/.hex carry addresses; .bin needs --addr), verify, reset
-  hil reset PLACE                           reset target via SWD
-  hil midi-send PLACE FILE.syx              send sysex file to the DUT's USB MIDI port
-  hil midi-dump PLACE SECONDS [OUT.syx]     capture MIDI from the DUT (hex to stdout, or raw to OUT)
-  hil record PLACE SECONDS OUT.wav [arecord args]   record the DUT's USB audio
-  hil play PLACE FILE.wav                   play FILE into the DUT's analog input (bench line out)
-  hil analog-record PLACE SECONDS OUT.wav   record the DUT's analog output (bench line in)
-  hil loop PLACE IN.wav OUT.wav [USB.wav]   play IN into the DUT while recording its analog out (+ optionally its USB audio)
-  hil rescan [--probe]                      re-discover devices (automatic on plug/unplug); --probe re-reads SWD targets
-Locking: every command that touches a place takes its lock for the duration unless you already hold it.
-Busy place -> exit 75 (or wait up to --wait seconds). Identity = $HIL_AGENT (set by the Mac wrapper).
+ROOT = pathlib.Path(os.environ.get("HIL_ROOT", "/srv/hil"))          # persistent state
+RUN = pathlib.Path(os.environ.get("HIL_RUN", "/run/hil"))            # volatile state (cleared at boot)
+LGC = os.environ.get("HIL_LGC", "/home/bench/labgrid-venv/bin/labgrid-client")
+BUILDBOT = os.environ.get("HIL_BUILDBOT", "http://127.0.0.1:8010")
+INV, WORK, JOBS = ROOT / "inventory.json", ROOT / "work", ROOT / "jobs"
+DEFAULT_IDLE = 3600.0                      # session lock lapses after this long without a command
+LAPSED_TTL = 86400.0                       # how long a "your lock lapsed" notice is kept
+JOB_KEEP_DAYS = 30
+EX_OK, EX_USAGE, EX_NOINPUT, EX_UNAVAILABLE, EX_BUSY, EX_LAPSED, EX_NOPERM, EX_CANCELLED = 0, 64, 66, 69, 75, 76, 77, 130
+FINAL = ("done", "failed", "cancelled", "interrupted")
+
+HELP = """\
+bench - shared hardware-in-the-loop bench
+
+Places and locks
+  bench list [--json]                       connected places, what they are, who holds them, queue length
+  bench show PLACE [--json]                 everything about one place (wiring, notes, probe, env)
+  bench lock [--wait D] [--idle D] PLACE... hold places across several commands (lapses after --idle, default 1h)
+  bench unlock PLACE...                     release your session lock
+  bench release --force PLACE               operator only: break someone else's lock
+
+Commands on a place (each takes the place's lock for its duration; Ctrl-C or a dropped connection stops it)
+  bench run [--wait D] [--exclusive] PLACE[,PLACE...] -- CMD...
+  bench flash [--wait D] PLACE FILE [--addr A]   SWD program + verify + reset (.bin needs --addr)
+  bench reset [--wait D] PLACE                   SWD reset
+  bench midi-send [--wait D] PLACE FILE.syx
+  bench midi-dump [--wait D] PLACE SECONDS [OUT.syx]
+  bench record [--wait D] PLACE SECONDS OUT.wav [-- ARECORD-ARGS]   DUT USB audio
+  bench play [--wait D] PLACE IN.wav                                into the DUT's analog input
+  bench analog-record [--wait D] PLACE SECONDS OUT.wav              the DUT's analog output
+  bench loop [--wait D] PLACE IN.wav OUT.wav [USB.wav]              play IN through the DUT, record its outputs
+
+Jobs (queued, run on the bench, survive a dropped connection; no time limit)
+  bench submit [--name N] [--wait D] [--exclusive] [-f PATH]... PLACE[,PLACE...] -- CMD...
+                                            prints the job number; -f copies files/dirs into the job dir
+  bench jobs [--all] [--json]               queued, running and recent jobs
+  bench log [-f] JOB                        job output; -f follows until it ends (exits with the job's code)
+  bench wait JOB                            block until the job ends; exits with the job's code
+  bench cancel JOB                          stop a queued or running job
+  bench fetch JOB [DIR]                     copy the job dir back (default ./job-JOB)
+
+Files and access
+  bench put FILE... / bench get PATH [DIR]  copy to / from your work dir on the bench
+  bench rescan [--probe]                    re-discover devices (automatic on plug/unplug)
+  bench ssh                                 shell on the bench          bench ui   web view of jobs (ssh tunnel)
+
+Conventions
+  BENCH_AGENT names you; it is required for anything that takes a lock or submits a job.
+  D is a duration: 90, 90s, 10m, 2h, 1d or forever. Commands default to --wait 0 (busy -> exit 75 at once);
+  jobs default to waiting forever. Waiters are served first come, first served.
+  --exclusive also waits until nothing else is running on the bench and keeps it that way (benchmarks).
+  Places that share a resource (e.g. the bench line in/out, audio-pch) lock it automatically.
+  Commands run in your work dir ($HIL_WORK); in a job, the job dir. Inside a job, `bench` works the same
+  and the job's own places need no extra lock. Environment: HIL_PLACE HIL_SERIAL HIL_MIDI HIL_ALSA
+  HIL_ANALOG_OUT HIL_ANALOG_IN HIL_OPENOCD HIL_PROBE_SERIAL HIL_WORK HIL_AGENT HIL_JOB.
+Exit codes
+  0 ok | the command's own code (128+N if killed by signal N) | 64 usage | 66 no such place/job
+  69 bench service unavailable, or job interrupted | 75 busy (still busy after --wait)
+  76 your session lock lapsed | 77 not yours (someone else's job or lock) | 130 cancelled
 """
-import json, os, re, signal, subprocess, sys, time, threading, fcntl, pathlib
 
-LGC = "/home/bench/labgrid-venv/bin/labgrid-client"
-INV = pathlib.Path("/srv/hil/inventory.json")
-WORK = pathlib.Path("/srv/hil/work")
-EX_BUSY, EX_USAGE, EX_NOPLACE = 75, 64, 66
-AGENT = re.sub(r"[^A-Za-z0-9_.@-]", "_", os.environ.get("HIL_AGENT", "local"))
-ME = f"agent/{AGENT}"
-ENV = {**os.environ, "LG_COORDINATOR": "127.0.0.1:20408", "LG_HOSTNAME": "agent", "LG_USERNAME": AGENT}
+# ---------------------------------------------------------------- helpers
+class Exit(Exception):
+    def __init__(self, code, msg=None): self.code, self.msg = code, msg
 
-def die(msg, code=1):
-    print(f"hil: {msg}", file=sys.stderr); sys.exit(code)
+def die(code, msg): raise Exit(code, msg)
+def now(): return time.time()
+def iso(t): return datetime.datetime.fromtimestamp(t).isoformat(timespec="seconds") if t else None
+def ago(t): return fmt_dur(now() - t) if t else "-"
 
-def lgc(*args, check=False):
-    r = subprocess.run([LGC, *args], capture_output=True, text=True, env=ENV)
-    if check and r.returncode: die(f"labgrid-client {' '.join(args)}: {r.stderr.strip()}")
-    return r
+def fmt_dur(s):
+    if s is None or s == math.inf: return "forever"
+    d, r = divmod(max(int(s), 0), 86400); h, r = divmod(r, 3600); m, sec = divmod(r, 60)
+    if d: return f"{d}d{h}h" if h else f"{d}d"
+    if h: return f"{h}h{m:02d}m" if m else f"{h}h"
+    return f"{m}m" if m else f"{sec}s"
 
+def parse_dur(v):
+    v = str(v).strip().lower()
+    if v in ("forever", "inf", "infinite", "never"): return math.inf
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", v)
+    if not m: raise argparse.ArgumentTypeError(f"bad duration '{v}' (use e.g. 90, 90s, 10m, 2h, 1d, forever)")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+def seconds(v):
+    """Whole seconds for recordings (arecord/amidi take integers); accepts 5, 5s, 2m."""
+    d = parse_dur(v)
+    if d == math.inf or d <= 0: raise argparse.ArgumentTypeError(f"bad duration '{v}'")
+    return int(math.ceil(d))
+
+def agent_name(required=True):
+    a = os.environ.get("HIL_AGENT", "").strip()
+    if not a:
+        if required: die(EX_USAGE, "set BENCH_AGENT to a name for this job or agent (it shows as the lock owner)")
+        return None
+    return re.sub(r"[^A-Za-z0-9_.@-]", "_", a)[:64]
+
+def read_json(p, default=None):
+    try: return json.loads(pathlib.Path(p).read_text())
+    except (OSError, ValueError): return default
+
+def write_json(p, data):
+    p = pathlib.Path(p); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp"); tmp.write_text(json.dumps(data, indent=2)); tmp.replace(p)
+
+def pid_alive(pid):
+    try: os.kill(pid, 0); return True
+    except ProcessLookupError: return False
+    except PermissionError: return True
+
+def boot_id():
+    try: return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError: return ""
+
+# ---------------------------------------------------------------- inventory
 def inventory():
-    return json.loads(INV.read_text()) if INV.exists() else {"duts": [], "probes": [], "scopes": []}
+    return read_json(INV, {"duts": [], "probes": [], "scopes": [], "shared": []})
 
 def places():
-    inv = inventory(); out = {}
-    for d in inv["duts"]: out[d["place"]] = {"kind": "dut", **d}
-    for p in inv["probes"]:
-        if p["place"] not in out: out[p["place"]] = {"kind": "swd", "probe": {k: p.get(k) for k in ("serial", "id_path", "target_cfg", "dev_id")}, **p}
-    for s in inv["scopes"]: out[s["place"]] = {"kind": "scope", **s}
+    inv, out = inventory(), {}
+    for d in inv.get("duts", []): out[d["place"]] = {"kind": "dut", **d}
+    for p in inv.get("probes", []):
+        if p["place"] not in out:
+            out[p["place"]] = {"kind": "swd", "probe": {k: p.get(k) for k in ("serial", "id_path", "target_cfg", "dev_id")}, **p}
+    for s in inv.get("scopes", []): out[s["place"]] = {"kind": "scope", **s}
+    for s in inv.get("shared", []): out[s["place"]] = {"kind": "shared", **s}
     return out
 
-def owner(place):
-    m = re.search(r"acquired:\s*(\S+)", lgc("-p", place, "show").stdout)
-    return None if not m or m.group(1) == "None" else m.group(1)
+def split_places(spec):
+    names = [p for p in re.split(r"[,\s]+", spec or "") if p]
+    if not names: die(EX_USAGE, "missing PLACE")
+    return names
 
-def acquire(place, wait):
-    if place not in places(): die(f"unknown place '{place}' (see: hil list)", EX_NOPLACE)
-    if owner(place) == ME: return False          # already held by us: don't release afterwards
-    deadline = time.time() + (wait or 0)
+def expand(names, ps=None):
+    """Requested places plus the shared resources they use, validated, in lock order."""
+    ps = ps if ps is not None else places()
+    for n in names:
+        if n not in ps: die(EX_NOINPUT, f"no place '{n}' is connected (see: bench list)")
+    full = set(names)
+    for n in names: full.update(ps[n].get("shares", []))
+    return sorted(full)
+
+# ---------------------------------------------------------------- labgrid
+def lg_env(owner_agent):
+    return {**os.environ, "LG_COORDINATOR": "127.0.0.1:20408", "LG_HOSTNAME": "agent", "LG_USERNAME": owner_agent or "bench"}
+
+def lg(agent, *args, check=False):
+    r = subprocess.run([LGC, *args], capture_output=True, text=True, env=lg_env(agent))
+    if check and r.returncode: die(EX_UNAVAILABLE, f"labgrid-client {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r
+
+def lg_places():
+    """{place: {"owner": "agent/x" | None, "reservation": id | None}} for every coordinator place (one call)."""
+    out, cur = {}, None
+    for line in lg(None, "-v", "places").stdout.splitlines():
+        m = re.match(r"Place '(.+)':", line)
+        if m: cur = out.setdefault(m.group(1), {"owner": None, "reservation": None}); continue
+        m = re.match(r"\s+acquired:\s*(\S+)", line)
+        if m and cur is not None: cur["owner"] = None if m.group(1) == "None" else m.group(1)
+        m = re.match(r"\s+reservation:\s*(\S+)", line)
+        if m and cur is not None: cur["reservation"] = m.group(1)
+    return out
+
+def lg_reservations():
+    out, cur = [], None
+    for line in lg(None, "reservations").stdout.splitlines():
+        m = re.match(r"Reservation '(.+)':", line)
+        if m: cur = {"id": m.group(1)}; out.append(cur); continue
+        m = re.match(r"\s+(owner|state):\s*(\S+)", line)
+        if m and cur is not None: cur[m.group(1)] = m.group(2)
+        m = re.match(r"\s+main:\s*name=(\S+)", line)
+        if m and cur is not None and "place" not in cur: cur["place"] = m.group(1)
+    return out
+
+def queue_len(place, res=None, exclude=None):
+    res = lg_reservations() if res is None else res
+    return sum(1 for r in res if r.get("place") == place and r.get("state") in ("waiting", "allocated") and r["id"] != exclude)
+
+def short(owner): return owner.split("/", 1)[1] if owner and owner.startswith("agent/") else owner
+
+# ---------------------------------------------------------------- volatile records (/run/hil)
+def held_path(p): return RUN / "held" / f"{p}.json"        # a command or job currently using the place
+def lease_path(p): return RUN / "leases" / f"{p}.json"     # a session lock (bench lock)
+def lapsed_path(p, a): return RUN / "lapsed" / f"{p}@{a}"
+
+def check_lapsed(places_, agent):
+    for p in places_:
+        f = lapsed_path(p, agent)
+        if f.exists():
+            why = f.read_text().strip(); f.unlink(missing_ok=True)
+            die(EX_LAPSED, f"your session lock on {p} lapsed ({why}); the device may have been used since. "
+                           f"Re-check it, then `bench lock {p}` again")
+
+def abandoned():
+    """An interactive command whose client went away while it was still waiting must not start later."""
+    if not os.environ.get("HIL_JOB") and os.getppid() == 1: die(EX_CANCELLED, "client disconnected while waiting")
+
+def flock_wait(path, mode, deadline, what):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
     while True:
-        r = lgc("-p", place, "acquire")
-        if r.returncode == 0: return True
-        cur = owner(place)
-        if cur == ME: return True
-        if time.time() >= deadline:
-            die(f"place '{place}' is busy (held by {cur})", EX_BUSY)
-        time.sleep(2)
+        try: fcntl.flock(fd, mode | fcntl.LOCK_NB); return fd
+        except BlockingIOError:
+            if now() >= deadline: os.close(fd); die(EX_BUSY, f"{what} is busy")
+            try: abandoned()
+            except Exit: os.close(fd); raise
+            time.sleep(0.5)
 
-def release(place, force=False):
-    args = ["-p", place, "release"] + (["--kick"] if force else [])
-    lgc(*args)
+def flock_free(path):
+    if not path.exists(): return True
+    fd = os.open(path, os.O_RDONLY)
+    try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); return True
+    except BlockingIOError: return False
+    finally: os.close(fd)
 
-def hil_env(place):
-    p = places()[place]; e = {"HIL_PLACE": place, "HIL_KIND": p["kind"], "HIL_AGENT": AGENT}
-    w = WORK / AGENT; w.mkdir(parents=True, exist_ok=True); e["HIL_WORK"] = str(w)
-    for k, v in (("HIL_PRODUCT", p.get("product")), ("HIL_SERIAL", p.get("serial")), ("HIL_MIDI", p.get("midi")),
-                 ("HIL_ALSA", p.get("alsa_dev")), ("HIL_USB", p.get("usb"))):
+# ---------------------------------------------------------------- acquiring places
+def busy_msg(place, owner, n):
+    h = read_json(held_path(place)) or {}
+    what = f": {h['what']}" if h.get("what") and short(h.get("owner")) == short(owner) else ""
+    lease = read_json(lease_path(place))
+    if lease and not what: what = f" (session lock, idle {ago(lease['last'])})"
+    q = f", {n} waiting" if n else ""
+    return f"place {place} is busy: held by {short(owner)}{what}{q}"
+
+def acquire_place(place, agent, deadline, on_wait=None):
+    """Take labgrid ownership of one place, queueing first come first served. Returns (mode, reservation):
+    mode 'own' (we acquired; release afterwards) or 'session' (our own session lock; keep it)."""
+    me = f"agent/{agent}"
+    st = lg_places().get(place, {})
+    if st.get("owner") == me and lease_path(place).exists() and (read_json(lease_path(place)) or {}).get("owner") == agent:
+        return "session", None
+    if st.get("owner") is None and st.get("reservation") is None and queue_len(place) == 0:
+        if lg(agent, "-p", place, "acquire").returncode == 0: return "own", None
+    if now() >= deadline:
+        st2 = lg_places().get(place, {}); n = queue_len(place)
+        owner = st2.get("owner") or st.get("owner")
+        die(EX_BUSY, busy_msg(place, owner, n) if owner else f"place {place} has {n} waiting ahead of you (use --wait)")
+    if on_wait: on_wait(place)
+    started = now()
+    while True:                                   # queue through a labgrid reservation
+        r = lg(agent, "reserve", "--shell", f"name={place}")
+        m = re.search(r"LG_RESERVATION=(\S+)", r.stdout)
+        if not m: die(EX_UNAVAILABLE, f"could not queue for {place}: {(r.stderr or r.stdout).strip()}")
+        rid = m.group(1)
+        w = subprocess.Popen([LGC, "wait", rid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=lg_env(agent))
+        try:
+            while w.poll() is None:
+                abandoned()
+                if now() >= deadline:
+                    w.kill(); lg(agent, "cancel-reservation", rid)
+                    st = lg_places().get(place, {}); n = queue_len(place, exclude=rid)
+                    die(EX_BUSY, (busy_msg(place, st["owner"], n) if st.get("owner") else f"place {place}: still {n} waiting ahead of you")
+                        + f" after waiting {fmt_dur(now() - started)}")
+                time.sleep(0.5)
+        except BaseException:
+            w.kill(); lg(agent, "cancel-reservation", rid); raise
+        if lg(agent, "-p", f"+{rid}", "acquire").returncode == 0: return "own", rid
+        lg(agent, "cancel-reservation", rid)          # lost a race or reservation expired: queue again
+        time.sleep(1)
+
+def release_place(place, agent, rid=None):
+    lg(agent, "-p", place, "release")
+    if rid: lg(agent, "cancel-reservation", rid)
+
+class Hold:
+    """Everything a command or job needs before it touches hardware, released in reverse order:
+    1. labgrid ownership of each place (sorted; queued FIFO), 2. per-place flock (serialises one agent's
+    own commands under a session lock), 3. host lock (shared; exclusive for --exclusive)."""
+    def __init__(self, names, agent, wait=0.0, exclusive=False, what="run", on_wait=None, on_hold=None):
+        self.agent, self.wait, self.exclusive, self.what = agent, wait, exclusive, what
+        self.on_wait, self.on_hold = on_wait, on_hold
+        self.held_env = set(filter(None, os.environ.get("HIL_HELD", "").split(",")))
+        self.places = [p for p in expand(names) if p not in self.held_env]
+        self.all = sorted(set(expand(names)) | self.held_env)
+        self.taken, self.fds = [], []
+
+    def __enter__(self):
+        if not self.places: return self                  # nested call inside a job/run that already holds them
+        check_lapsed(self.places, self.agent)
+        deadline = now() + self.wait
+        try:
+            for p in self.places:
+                mode, rid = acquire_place(p, self.agent, deadline, self.on_wait)
+                self.taken.append((p, mode, rid))
+                if mode == "session": write_json(lease_path(p), {**(read_json(lease_path(p)) or {}), "last": now()})
+                self.fds.append(flock_wait(RUN / f"place-{p}.lock", fcntl.LOCK_EX, deadline, f"place {p} (another of your commands)"))
+                write_json(held_path(p), {"owner": self.agent, "what": self.what, "pid": os.getpid(), "since": now(),
+                                          "mode": mode, "reservation": rid, "boot": boot_id()})
+            if not self.held_env:
+                if self.exclusive:
+                    pend = RUN / "host.pending"; write_json(pend, {"owner": self.agent, "what": self.what, "pid": os.getpid()})
+                    try: self.fds.append(flock_wait(RUN / "host.lock", fcntl.LOCK_EX, deadline, "the bench (running commands)"))
+                    finally: pend.unlink(missing_ok=True)
+                    write_json(RUN / "host.exclusive", {"owner": self.agent, "what": self.what, "since": now(), "pid": os.getpid()})
+                else:
+                    while (RUN / "host.pending").exists() or (RUN / "host.exclusive").exists():
+                        x = read_json(RUN / "host.exclusive") or read_json(RUN / "host.pending") or {}
+                        if x.get("pid") and not pid_alive(x["pid"]):
+                            for f in ("host.exclusive", "host.pending"):
+                                if (read_json(RUN / f) or {}).get("pid") == x["pid"]: (RUN / f).unlink(missing_ok=True)
+                            continue
+                        abandoned()
+                        if now() >= deadline: die(EX_BUSY, f"the bench is reserved exclusively by {x.get('owner')} ({x.get('what')})")
+                        time.sleep(1)
+                    self.fds.append(flock_wait(RUN / "host.lock", fcntl.LOCK_SH, deadline, "the bench"))
+        except BaseException:
+            self.__exit__(); raise
+        if self.on_hold: self.on_hold()
+        return self
+
+    def __exit__(self, *exc):
+        if self.exclusive: (RUN / "host.exclusive").unlink(missing_ok=True)
+        for fd in reversed(self.fds): os.close(fd)
+        for p, mode, rid in reversed(self.taken):
+            held_path(p).unlink(missing_ok=True)
+            if mode == "own": release_place(p, self.agent, rid)
+            else: write_json(lease_path(p), {**(read_json(lease_path(p)) or {}), "last": now()})
+        self.taken, self.fds = [], []
+
+# ---------------------------------------------------------------- environment for commands
+def place_env(names, agent, work):
+    ps = places(); first = ps[names[0]]
+    e = {"HIL_PLACE": names[0], "HIL_PLACES": ",".join(names), "HIL_KIND": first["kind"], "HIL_AGENT": agent or "",
+         "HIL_WORK": str(work)}
+    for k, v in (("HIL_PRODUCT", first.get("product")), ("HIL_SERIAL", first.get("serial")), ("HIL_MIDI", first.get("midi")),
+                 ("HIL_ALSA", first.get("alsa_dev")), ("HIL_USB", first.get("usb"))):
         if v: e[k] = v
-    an = p.get("analog") or {}
+    an = first.get("analog") or {}
     if an.get("out"): e["HIL_ANALOG_OUT"] = an["out"]
     if an.get("in"): e["HIL_ANALOG_IN"] = an["in"]
-    pr = p.get("probe")
+    pr = first.get("probe")
     if pr:
         e["HIL_PROBE_SERIAL"] = pr["serial"]; e["HIL_OPENOCD_TARGET"] = pr.get("target_cfg") or "target/stm32f4x.cfg"
         e["HIL_OPENOCD"] = (f"openocd -f interface/stlink.cfg -c 'adapter serial {pr['serial']}' "
                             f"-c 'transport select hla_swd' -f {e['HIL_OPENOCD_TARGET']}")
     return e
 
-def run_locked(place, wait, cmd, extra_env=None):
-    got = acquire(place, wait)
-    env = {**os.environ, **hil_env(place), **(extra_env or {})}
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-    def watchdog():                               # ssh session gone -> stop and unlock
-        while proc.poll() is None:
-            if os.getppid() == 1:
-                os.killpg(proc.pid, signal.SIGTERM); break
-            time.sleep(2)
-    threading.Thread(target=watchdog, daemon=True).start()
-    def on_sig(s, f): os.killpg(proc.pid, signal.SIGTERM)
-    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(s, on_sig)
-    try: rc = proc.wait()
-    finally:
-        if got: release(place)
-    return rc
+def with_bench_path(env):
+    """Scripts call `bench`; make sure it resolves to this installation (it sits next to hil)."""
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    return {**env, "PATH": here + os.pathsep + env.get("PATH", "/usr/bin:/bin")}
+
+def work_dir(agent):
+    if os.environ.get("HIL_JOB") and os.environ.get("HIL_WORK"): return pathlib.Path(os.environ["HIL_WORK"])
+    w = WORK / (agent or "_"); w.mkdir(parents=True, exist_ok=True); return w
+
+def run_held(names, agent, wait, cmd, exclusive=False, what="run"):
+    """Interactive command: hold the places, run cmd in the work dir; stop if the client's ssh goes away."""
+    work = work_dir(agent)
+    with Hold(names, agent, wait, exclusive, what) as h:
+        env = with_bench_path({**os.environ, **place_env(names, agent, work), "HIL_HELD": ",".join(h.all)})
+        proc = subprocess.Popen(cmd, env=env, cwd=work, start_new_session=True)
+        stop = lambda *_: _killpg(proc)
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(s, stop)
+        if not os.environ.get("HIL_JOB"):
+            def watchdog():                                  # client connection dropped -> stop
+                while proc.poll() is None:
+                    if os.getppid() == 1: _killpg(proc); return
+                    time.sleep(2)
+            threading.Thread(target=watchdog, daemon=True).start()
+        rc = proc.wait()
+        return 128 - rc if rc < 0 else rc
+
+def _killpg(proc, grace=10):
+    try: os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError: return
+    def later():
+        time.sleep(grace)
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    threading.Thread(target=later, daemon=True).start()
+
+def need_probe(place):
+    e = place_env([place], None, WORK)
+    if "HIL_OPENOCD" not in e: die(EX_USAGE, f"place {place} has no SWD probe")
+    return e
 
 def probe_cmd(place, tcl):
-    e = hil_env(place)
-    if "HIL_OPENOCD" not in e: die(f"place '{place}' has no SWD probe attached")
-    lock = pathlib.Path("/run/hil"); lock.mkdir(exist_ok=True)
-    return ["flock", str(lock / f"probe-{e['HIL_PROBE_SERIAL']}.lock"), "sh", "-c", f"{e['HIL_OPENOCD']} -c \"{tcl}\""]
+    e = need_probe(place)
+    return ["flock", str(RUN / f"probe-{e['HIL_PROBE_SERIAL']}.lock"), "sh", "-c", f"{e['HIL_OPENOCD']} -c {shlex.quote(tcl)}"]
 
-def main(a):
-    if not a or a[0] in ("-h", "--help", "help"): print(__doc__); return 0
-    cmd, a = a[0], a[1:]
-    wait = 0
-    if a[:1] == ["--wait"]: wait = float(a[1]); a = a[2:]
-    if cmd == "list":
-        ps = places()
-        if "--json" in a: print(json.dumps({k: {**v, "owner": owner(k)} for k, v in ps.items()}, indent=2)); return 0
-        print(f"{'PLACE':22} {'KIND':6} {'DEVICE':14} {'SWD':4} {'MIDI':10} {'AUDIO':18} {'ANALOG':6} OWNER")
-        for k, v in sorted(ps.items()):
-            print(f"{k:22} {v['kind']:6} {(v.get('product') or v.get('model') or v.get('type') or ''):14} "
-                  f"{'yes' if v.get('probe') else '-':4} {(v.get('midi') or '-'):10} {(v.get('alsa_dev') or '-'):18} {'yes' if v.get('analog') else '-':6} {owner(k) or '-'}")
-        print(f"(inventory {inventory().get('updated')})"); return 0
-    if cmd == "rescan":
-        r = subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "start", "hil-rescan@" + ("probe" if "--probe" in a else "quick") + ".service"])
-        subprocess.run(["sh", "-c", "sleep 1; journalctl -q -u 'hil-rescan@*' -n 1 -o cat"]); return r.returncode
-    if not a: die("missing PLACE", EX_USAGE)
-    place, rest = a[0], a[1:]
-    if cmd == "env":
-        for k, v in hil_env(place).items(): print(f"export {k}='{v}'")
-        return 0
-    if cmd == "lock": acquire(place, wait); print(f"locked {place} as {ME}"); return 0
-    if cmd == "unlock":
-        if owner(place) != ME: die(f"you ({ME}) don't hold '{place}' (owner: {owner(place)})")
-        release(place); print(f"unlocked {place}"); return 0
-    if cmd == "release":
-        if "--force" not in rest: die("use: hil release --force PLACE", EX_USAGE)
-        print(f"breaking lock on {place} (was {owner(place)})"); release(place, force=True); return 0
-    if cmd == "run":
-        if "--" in rest: rest = rest[rest.index("--") + 1:]
-        if not rest: die("missing command after --", EX_USAGE)
-        return run_locked(place, wait, rest)
-    if cmd == "flash":
-        if not rest: die("missing FILE", EX_USAGE)
-        f = rest[0]; addr = rest[rest.index("--addr") + 1] if "--addr" in rest else ""
-        if f.endswith(".bin") and not addr: die(".bin needs --addr (e.g. OWL firmware is NOT at 0x08000000 - that's the bootloader)", EX_USAGE)
-        return run_locked(place, wait, probe_cmd(place, f"program {f} {addr} verify reset exit"))
-    if cmd == "reset":
-        return run_locked(place, wait, probe_cmd(place, "init; reset run; shutdown"))
-    if cmd == "midi-send":
-        if not rest: die("missing FILE.syx", EX_USAGE)
-        return run_locked(place, wait, ["sh", "-c", f'amidi -p "$HIL_MIDI" -s "{rest[0]}"'])
-    if cmd == "midi-dump":
-        secs = rest[0] if rest else "5"
-        tgt = f'-r "{rest[1]}"' if len(rest) > 1 else "-d"
-        return run_locked(place, wait, ["sh", "-c", f'amidi -p "$HIL_MIDI" {tgt} -t {secs}'])
-    if cmd == "record":
-        if len(rest) < 2: die("usage: hil record PLACE SECONDS OUT.wav [arecord args]", EX_USAGE)
-        extra = " ".join(rest[2:]) or "-f S16_LE -r 48000 -c 2"
-        return run_locked(place, wait, ["sh", "-c", f'arecord -q -D "plug$HIL_ALSA" {extra} -d {rest[0]} "{rest[1]}"'])
-    if cmd in ("play", "analog-record", "loop"):
-        e = hil_env(place)
-        if "HIL_ANALOG_OUT" not in e: die(f"place '{place}' has no analog wiring (see /srv/hil/wiring.json)")
-        if cmd == "play":
-            if not rest: die("missing FILE.wav", EX_USAGE)
-            return run_locked(place, wait, ["sh", "-c", f'aplay -q -D "$HIL_ANALOG_OUT" "{rest[0]}"'])
-        if cmd == "analog-record":
-            if len(rest) < 2: die("usage: hil analog-record PLACE SECONDS OUT.wav", EX_USAGE)
-            return run_locked(place, wait, ["sh", "-c", f'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d {rest[0]} "{rest[1]}"'])
-        if len(rest) < 2: die("usage: hil loop PLACE IN.wav OUT.wav [USB.wav]", EX_USAGE)
-        src, out = rest[0], rest[1]; usb = rest[2] if len(rest) > 2 else ""
-        script = (f'd=$(soxi -D "{src}"); d=$(awk -v d="$d" \'BEGIN{{printf "%d", d+1.5}}\'); '
-                  f'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d $d "{out}" & '
-                  + (f'arecord -q -D "plug$HIL_ALSA" -f S16_LE -r 48000 -c 2 -d $d "{usb}" & ' if usb else "")
-                  + f'sleep 0.5; aplay -q -D "$HIL_ANALOG_OUT" "{src}"; wait')
-        return run_locked(place, wait, ["sh", "-c", script])
-    die(f"unknown command '{cmd}' (hil help)", EX_USAGE)
+def need_analog(place):
+    an = places()[place].get("analog") or {}
+    if not an.get("out"): die(EX_USAGE, f"place {place} has no analog wiring declared (operator: /srv/hil/devices.json)")
+
+def out_file(agent, rel):
+    """Output path for a recording: relative to the work dir, parent created."""
+    p = safe_rel(work_dir(agent), rel); p.parent.mkdir(parents=True, exist_ok=True); return str(p)
+
+def safe_rel(base, rel):
+    p = (base / rel).resolve()
+    if p != base.resolve() and base.resolve() not in p.parents: die(EX_USAGE, f"path '{rel}' is outside your work dir")
+    return p
+
+# ---------------------------------------------------------------- jobs
+def job_dir(j): return JOBS / str(int(j))
+
+def load_job(j):
+    try: jid = int(str(j).lstrip("#"))
+    except ValueError: die(EX_USAGE, f"bad job number '{j}'")
+    d = read_json(job_dir(jid) / "job.json")
+    if not d: die(EX_NOINPUT, f"no job {jid}")
+    return d
+
+def save_job(d):
+    write_json(job_dir(d["id"]) / "job.json", d)
+    mark = RUN / "active" / str(d["id"])                 # tmpfs index of unfinished jobs, so the reaper
+    if d["state"] in FINAL: mark.unlink(missing_ok=True)  # never has to read the disk on an idle bench
+    else: mark.parent.mkdir(parents=True, exist_ok=True); mark.touch()
+
+def new_job(job, slots):
+    """Allocate the next job number and a runner slot (one not used by an unfinished job) atomically."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with open(JOBS / ".seq", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); f.seek(0)
+        n = int(f.read().strip() or 0) + 1
+        f.seek(0); f.truncate(); f.write(str(n)); f.flush()
+        busy = {}
+        for j in all_jobs():
+            if j["state"] not in FINAL and j.get("slot"): busy[j["slot"]] = busy.get(j["slot"], 0) + 1
+        slot = min(slots, key=lambda s: (busy.get(s["name"], 0), s["name"]))
+        job.update(id=n, slot=slot["name"]); (JOBS / str(n) / "work").mkdir(parents=True); save_job(job)
+    return job, slot["builderid"]
+
+def buildbot(method, path, payload=None):
+    req = urllib.request.Request(BUILDBOT + "/api/v2/" + path, method=method,
+                                 data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r: return json.loads(r.read() or b"{}")
+    except (urllib.error.URLError, OSError) as e:
+        die(EX_UNAVAILABLE, f"the job runner (buildbot) is not reachable: {e}")
+
+def job_code(d):
+    return {"done": 0, "cancelled": EX_CANCELLED, "interrupted": EX_UNAVAILABLE}.get(d["state"], d.get("exit") or 1)
+
+def job_line(d):
+    el = (d.get("finished") or now()) - d["started"] if d.get("started") else None
+    return (f"{d['id']:>5}  {d['state']:<11} {','.join(d['places']):<26} {d['agent']:<18} {(d.get('name') or '')[:24]:<24} "
+            f"{ago(d['submitted']):>6}  {fmt_dur(el) if el is not None else '-':>6}  {'' if d.get('exit') is None else d['exit']}")
+
+# ---------------------------------------------------------------- commands
+def cmd_list(a):
+    ps, lp, res = places(), lg_places(), lg_reservations()
+    rows = []
+    for name, p in sorted(ps.items()):
+        st = lp.get(name, {}); lease = read_json(lease_path(name)); held = read_json(held_path(name))
+        rows.append({"place": name, "kind": p["kind"], "device": p.get("product") or p.get("model") or p.get("desc") or "",
+                     "serial": p.get("serial"), "status": p.get("status", "ok"), "swd": bool(p.get("probe")),
+                     "midi": p.get("midi"), "audio": p.get("alsa_dev"), "analog": (p.get("analog") or {}).get("desc") or bool(p.get("analog")),
+                     "shares": p.get("shares", []), "notes": p.get("notes"), "owner": short(st.get("owner")),
+                     "using": held.get("what") if held else None,
+                     "session": {"idle_for": now() - lease["last"], "idle_limit": lease["idle"]} if lease else None,
+                     "waiting": queue_len(name, res)})
+    host = read_json(RUN / "host.exclusive")
+    if a.json:
+        print(json.dumps({"updated": inventory().get("updated"), "exclusive": host, "places": rows}, indent=2)); return 0
+    print(f"{'PLACE':20} {'KIND':6} {'DEVICE':13} {'SWD':3} {'MIDI':9} {'AUDIO':19} {'ANALOG':6} HELD BY")
+    for r in rows:
+        who = "-"
+        if r["owner"]:
+            who = r["owner"] + (f": {r['using']}" if r["using"] else "")
+            if r["session"]: who += f" (lock, idle {fmt_dur(r['session']['idle_for'])}/{fmt_dur(r['session']['idle_limit'])})"
+        if r["waiting"]: who += f", {r['waiting']} waiting"
+        dev = r["device"] + (" [BOOT]" if r["status"] == "bootloader" else "")
+        print(f"{r['place']:20} {r['kind']:6} {dev[:13]:13} {'yes' if r['swd'] else '-':3} {(r['midi'] or '-'):9} "
+              f"{(r['audio'] or '-')[:19]:19} {'yes' if r['analog'] else '-':6} {who}")
+    if host: print(f"bench reserved exclusively by {host['owner']} ({host['what']}) since {ago(host['since'])}")
+    print(f"(devices scanned {inventory().get('updated')}; `bench show PLACE` for wiring and notes)")
+    return 0
+
+def cmd_show(a):
+    ps = places()
+    if a.place not in ps: die(EX_NOINPUT, f"no place '{a.place}' is connected (see: bench list)")
+    p = dict(ps[a.place]); st = lg_places().get(a.place, {})
+    p["owner"] = short(st.get("owner")); p["held"] = read_json(held_path(a.place)); p["session"] = read_json(lease_path(a.place))
+    p["waiting"] = queue_len(a.place); p["env"] = place_env([a.place], agent_name(False), WORK / (agent_name(False) or "_"))
+    if a.json: print(json.dumps(p, indent=2)); return 0
+    for k in ("kind", "product", "status", "serial", "usb", "midi", "alsa_dev", "shares", "notes", "owner", "waiting"):
+        if p.get(k) not in (None, "", []): print(f"{k:10} {p[k]}")
+    if p.get("analog"): print(f"{'analog':10} out={p['analog'].get('out')} in={p['analog'].get('in')}\n{'':10} {p['analog'].get('desc', '')}")
+    if p.get("probe"): print(f"{'swd':10} ST-Link {p['probe']['serial']} {p['probe'].get('target_cfg')} dev_id={p['probe'].get('dev_id')}")
+    if p["held"]: print(f"{'using':10} {p['held']['what']} since {ago(p['held']['since'])}")
+    if p["session"]: print(f"{'session':10} lock by {p['session']['owner']}, idle {ago(p['session']['last'])} of {fmt_dur(p['session']['idle'])}")
+    print("env:"); [print(f"  {k}={v}") for k, v in p["env"].items()]
+    return 0
+
+def cmd_env(a):
+    agent = agent_name(False)
+    for k, v in place_env(expand([a.place]) and [a.place], agent, WORK / (agent or "_")).items(): print(f"export {k}={shlex.quote(v)}")
+    return 0
+
+def cmd_lock(a):
+    agent = agent_name(); deadline = now() + a.wait
+    for p in expand(a.places):
+        lapsed_path(p, agent).unlink(missing_ok=True)
+        lease = read_json(lease_path(p))
+        if lease and lease.get("owner") == agent:
+            lease.update(idle=a.idle, last=now()); write_json(lease_path(p), lease); print(f"{p}: already yours; idle limit {fmt_dur(a.idle)}"); continue
+        mode, rid = acquire_place(p, agent, deadline, lambda q: print(f"waiting for {q} ...", file=sys.stderr))
+        write_json(lease_path(p), {"owner": agent, "idle": a.idle, "last": now(), "since": now(), "reservation": rid, "boot": boot_id()})
+        print(f"{p}: locked by {agent}; lapses after {fmt_dur(a.idle)} without a command (bench unlock {p})")
+    return 0
+
+def cmd_unlock(a):
+    agent = agent_name(); rc = 0
+    for p in expand(a.places):
+        lease = read_json(lease_path(p))
+        if not lease or lease.get("owner") != agent:
+            owner = short(lg_places().get(p, {}).get("owner"))
+            print(f"bench: {p}: you have no session lock (held by {owner or 'nobody'})", file=sys.stderr); rc = 1; continue
+        if not flock_free(RUN / f"place-{p}.lock"):
+            print(f"bench: {p}: one of your commands is still running on it; unlock after it ends", file=sys.stderr); rc = EX_BUSY; continue
+        lease_path(p).unlink(missing_ok=True); release_place(p, agent, lease.get("reservation")); print(f"{p}: unlocked")
+    return rc
+
+def cmd_release(a):
+    if not a.force: die(EX_USAGE, "breaking a lock needs --force (operator only; prefer asking the owner)")
+    st = lg_places().get(a.place, {})
+    print(f"breaking the lock on {a.place} (held by {short(st.get('owner'))})")
+    lg(None, "-p", a.place, "release", "--kick")
+    lease = read_json(lease_path(a.place))
+    if lease: lapsed_path(a.place, lease["owner"]).write_text("broken by the operator"); lease_path(a.place).unlink(missing_ok=True)
+    return 0
+
+def cmd_run(a):
+    if not a.cmd: die(EX_USAGE, "missing command after --")
+    return run_held(split_places(a.place), agent_name(), a.wait, a.cmd, a.exclusive, "run " + shlex.join(a.cmd)[:60])
+
+def device_cmd(a, what, cmd):
+    return run_held([a.place], agent_name(), a.wait, cmd, False, what)
+
+def cmd_flash(a):
+    if a.file.endswith(".bin") and not a.addr: die(EX_USAGE, ".bin needs --addr (OWL firmware is NOT at 0x08000000: that's the bootloader)")
+    if a.addr and int(a.addr, 0) == 0x08000000 and places().get(a.place, {}).get("family") == "owl":
+        die(EX_USAGE, "refusing to flash an OWL at 0x08000000 (the bootloader)")
+    need_probe(a.place)
+    return device_cmd(a, f"flash {os.path.basename(a.file)}", probe_cmd(a.place, f"program {{{a.file}}} {a.addr or ''} verify reset exit"))
+
+def cmd_reset(a):
+    need_probe(a.place); return device_cmd(a, "reset", probe_cmd(a.place, "init; reset run; shutdown"))
+
+def cmd_midi_send(a): return device_cmd(a, "midi-send", ["sh", "-c", 'amidi -p "$HIL_MIDI" -s "$1"', "-", a.file])
+
+def cmd_midi_dump(a):
+    tgt = ["-r", out_file(agent_name(), a.out)] if a.out else ["-d"]
+    return device_cmd(a, "midi-dump", ["sh", "-c", 'amidi -p "$HIL_MIDI" "$@"', "-", *tgt, "-t", str(a.seconds)])
+
+def cmd_record(a):
+    extra = a.args or ["-f", "S16_LE", "-r", "48000", "-c", "2"]
+    return device_cmd(a, "record", ["sh", "-c", 'arecord -q -D "plug$HIL_ALSA" "$@"', "-", *extra, "-d", str(a.seconds), out_file(agent_name(), a.out)])
+
+def cmd_play(a):
+    need_analog(a.place); return device_cmd(a, "play", ["sh", "-c", 'aplay -q -D "$HIL_ANALOG_OUT" "$1"', "-", a.file])
+
+def cmd_analog_record(a):
+    need_analog(a.place)
+    return device_cmd(a, "analog-record", ["sh", "-c", 'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d "$1" "$2"', "-", str(a.seconds), out_file(agent_name(), a.out)])
+
+def cmd_loop(a):
+    need_analog(a.place)
+    script = ('d=$(soxi -D "$1"); d=$(awk -v d="$d" \'BEGIN{printf "%d", d+1.5}\'); '
+              'arecord -q -D "$HIL_ANALOG_IN" -f S16_LE -r 48000 -c 2 -d $d "$2" & '
+              'if [ -n "$3" ]; then arecord -q -D "plug$HIL_ALSA" -f S16_LE -r 48000 -c 2 -d $d "$3" & fi; '
+              'sleep 0.5; aplay -q -D "$HIL_ANALOG_OUT" "$1"; wait')
+    ag = agent_name()
+    return device_cmd(a, "loop", ["sh", "-c", script, "-", a.inp, out_file(ag, a.out), out_file(ag, a.usb) if a.usb else ""])
+
+def cmd_put(a):
+    agent = agent_name(); dest = safe_rel(work_dir(agent), a.dest or "."); dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as t: t.extractall(dest, filter="data")
+    return 0
+
+def cmd_get(a):
+    agent = agent_name(False); base = work_dir(agent) if not a.job else job_dir(load_job(a.job)["id"])
+    paths = [safe_rel(base, p) for p in a.paths]
+    for p in paths:
+        if not p.exists(): die(EX_NOINPUT, f"no such file on the bench: {p.relative_to(base.resolve())}")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
+        for p in paths: t.add(p, arcname=p.name)
+    sys.stdout.flush()
+    if a.remove:
+        for p in paths: shutil.rmtree(p) if p.is_dir() else p.unlink()
+    return 0
+
+def cmd_rm(a):
+    base = work_dir(agent_name())
+    for rel in a.paths:
+        p = safe_rel(base, rel)
+        if p == base.resolve(): die(EX_USAGE, "refusing to remove the work dir itself")
+        shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+    return 0
+
+def cmd_rescan(a):
+    r = subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "start", "hil-rescan@" + ("probe" if a.probe else "quick") + ".service"])
+    if r.returncode: return r.returncode
+    return cmd_list(argparse.Namespace(json=False))
+
+# jobs
+def cmd_submit(a):
+    agent = agent_name(); names = split_places(a.place); expand(names)
+    if not a.cmd: die(EX_USAGE, "missing command after --")
+    slots = [b for b in buildbot("GET", "builders?field=builderid&field=name&field=tags")["builders"] if "slot" in (b.get("tags") or [])]
+    if not slots: die(EX_UNAVAILABLE, "the job runner has no slots configured")
+    job, bid = new_job({"name": a.name, "agent": agent, "places": names, "exclusive": a.exclusive, "cmd": a.cmd,
+                        "wait": None if a.wait == math.inf else a.wait, "state": "staging", "submitted": now(), "exit": None}, slots)
+    jid = job["id"]; w = job_dir(jid) / "work"
+    try:
+        if a.files:
+            with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as t: t.extractall(w, filter="data")
+        job["state"] = "queued"; save_job(job)
+        r = buildbot("POST", "forceschedulers/submit", {"jsonrpc": "2.0", "method": "force", "id": 1, "params": {
+            "builderid": str(bid), "job": str(jid), "agent": agent, "virtual_builder_name": ",".join(names),
+            "reason": f"job {jid} by {agent}" + (f": {a.name}" if a.name else ""), "owner": agent}})
+        if "error" in r: die(EX_UNAVAILABLE, f"job runner refused job {jid}: {r['error'].get('message')}")
+        job["buildrequest"] = list(r["result"][1].values())[0]; save_job(job)
+    except (Exit, tarfile.TarError, OSError) as e:
+        job.update(state="failed", exit=EX_UNAVAILABLE, finished=now()); save_job(job)
+        if isinstance(e, Exit): raise
+        die(EX_USAGE, f"could not unpack the job's files: {e}")
+    print(jid)
+    print(f"job {jid} queued for {','.join(names)} (bench log -f {jid} | bench wait {jid} | bench cancel {jid})", file=sys.stderr)
+    return 0
+
+def cmd_job_exec(a):
+    """Run by the job runner (buildbot worker). Never re-runs a job: a retry after a restart is marked interrupted."""
+    job = load_job(a.job)
+    if job["state"] != "queued":
+        if job["state"] not in FINAL: job.update(state="interrupted", finished=now()); save_job(job)
+        print(f"job {job['id']} was {job['state']}; not running it again (resubmit if needed)"); return EX_UNAVAILABLE
+    d = job_dir(job["id"]); w = d / "work"; log = open(d / "output.log", "ab", buffering=0)
+    job.update(state="waiting", pid=os.getpid(), boot=boot_id()); save_job(job)
+    os.environ.update(HIL_AGENT=job["agent"], HIL_JOB=str(job["id"]), HIL_WORK=str(w))
+    proc = None; cancelled = []
+    def on_term(*_):          # `bench cancel` marks the job first; any other stop (runner restart, UI) is an interruption
+        by = (load_job(job["id"]).get("cancel") or {}).get("by")
+        cancelled.append(by)
+        if proc: _killpg(proc, grace=30)
+        else: raise Exit(EX_CANCELLED if by else EX_UNAVAILABLE, f"cancelled by {by} while waiting" if by else "stopped while waiting")
+    signal.signal(signal.SIGTERM, on_term); signal.signal(signal.SIGINT, on_term)
+    def note(msg):
+        line = f"[bench {datetime.datetime.now():%H:%M:%S}] {msg}\n".encode(); log.write(line); sys.stdout.buffer.write(line); sys.stdout.flush()
+    note(f"job {job['id']} by {job['agent']}: {shlex.join(job['cmd'])}")
+    try:
+        wait = math.inf if job.get("wait") is None else job["wait"]
+        with Hold(job["places"], job["agent"], wait, job.get("exclusive"), f"job {job['id']}",
+                  on_wait=lambda p: note(f"waiting for {p}")) as h:
+            job.update(state="running", started=now()); save_job(job); note(f"holding {','.join(h.all)}; running")
+            env = with_bench_path({**os.environ, **place_env(job["places"], job["agent"], w), "HIL_HELD": ",".join(h.all), "HIL_JOB": str(job["id"])})
+            proc = subprocess.Popen(job["cmd"], cwd=w, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+                log.write(chunk); sys.stdout.buffer.write(chunk); sys.stdout.flush()
+            rc = proc.wait()
+            if rc < 0: rc = 128 - rc                      # killed by a signal: shell convention
+    except Exit as e:
+        state = {EX_CANCELLED: "cancelled", EX_UNAVAILABLE: "interrupted"}.get(e.code, "failed") if cancelled else "failed"
+        note(e.msg or state); job.update(state=state, exit=e.code, finished=now()); save_job(job); return e.code
+    except FileNotFoundError as e:
+        note(f"cannot run: {e}"); job.update(state="failed", exit=127, finished=now()); save_job(job); return 127
+    state = ("cancelled" if cancelled[0] else "interrupted") if cancelled else ("done" if rc == 0 else "failed")
+    job.update(state=state, exit=rc, finished=now()); save_job(job)
+    note(f"{state}" + (f" by {cancelled[0]}" if cancelled and cancelled[0] else "") + f" (exit {rc})")
+    return rc
+
+def all_jobs():
+    out = []
+    for d in JOBS.glob("[0-9]*"):
+        j = read_json(d / "job.json")
+        if j: out.append(j)
+    return sorted(out, key=lambda j: j["id"])
+
+def cmd_jobs(a):
+    js = all_jobs()
+    if not a.all: js = [j for j in js if j["state"] not in FINAL or now() - (j.get("finished") or 0) < 86400]
+    if a.json: print(json.dumps(js, indent=2)); return 0
+    print(f"{'JOB':>5}  {'STATE':<11} {'PLACES':<26} {'AGENT':<18} {'NAME':<24} {'AGE':>6}  {'RAN':>6}  EXIT")
+    for j in js: print(job_line(j))
+    if not js: print("(no jobs in the last 24h; --all for older)")
+    return 0
+
+def cmd_log(a):
+    job = load_job(a.job); f = job_dir(job["id"]) / "output.log"; pos = 0
+    while True:
+        if f.exists():
+            with open(f, "rb") as fh:
+                fh.seek(pos); data = fh.read(); pos += len(data); sys.stdout.buffer.write(data); sys.stdout.flush()
+        job = load_job(a.job)
+        if not a.follow: return 0
+        if job["state"] in FINAL and (not f.exists() or f.stat().st_size == pos): return job_code(job)
+        time.sleep(1)
+
+def cmd_wait(a):
+    job = load_job(a.job)
+    while job["state"] not in FINAL: time.sleep(2); job = load_job(a.job)
+    print(f"job {job['id']} {job['state']}" + (f" (exit {job['exit']})" if job.get("exit") is not None else ""), file=sys.stderr)
+    return job_code(job)
+
+def cmd_cancel(a):
+    agent = agent_name(); job = load_job(a.job)
+    if job["agent"] != agent and not a.force: die(EX_NOPERM, f"job {job['id']} belongs to {job['agent']} (use --force if you are the operator)")
+    if job["state"] in FINAL: print(f"job {job['id']} already {job['state']}"); return 0
+    if job["state"] == "queued" and job.get("buildrequest"):
+        buildbot("POST", f"buildrequests/{job['buildrequest']}", {"jsonrpc": "2.0", "method": "cancel", "id": 1, "params": {"reason": f"cancelled by {agent}"}})
+        job = load_job(a.job)
+        if job["state"] == "queued": job.update(state="cancelled", finished=now(), exit=EX_CANCELLED); save_job(job)
+    if job["state"] in ("waiting", "running") and job.get("pid"):
+        job["cancel"] = {"by": agent, "at": now()}; save_job(job)
+        try: os.kill(job["pid"], signal.SIGTERM)
+        except ProcessLookupError: pass
+    print(f"job {job['id']}: cancelling"); return 0
+
+def cmd_fetch(a):
+    job = load_job(a.job); d = job_dir(job["id"])
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
+        for name in ("job.json", "output.log", "work"):
+            if (d / name).exists(): t.add(d / name, arcname=name)
+    return 0
+
+# maintenance (run by hil-reap.timer / at boot)
+def cmd_reap(a):
+    me, events = boot_id(), []
+    records = list((RUN / "held").glob("*.json")) + list((RUN / "leases").glob("*.json"))
+    lp = lg_places() if (a.boot or records) else {}      # idle bench: no labgrid calls, no CPU
+    if a.boot:          # nothing from before this boot is running any more
+        for p, st in lp.items():
+            o = st.get("owner")
+            if o and o.startswith("agent/"):
+                release_place(p, short(o)); (RUN / "lapsed").mkdir(parents=True, exist_ok=True)
+                lapsed_path(p, short(o)).write_text("the bench restarted"); events.append(f"released {p} from {short(o)} (boot)")
+        for res in lg_reservations(): lg(None, "cancel-reservation", res["id"])
+    for f in (RUN / "held").glob("*.json"):                     # holder died without cleaning up (SIGKILL, OOM)
+        h = read_json(f) or {}
+        if h.get("pid") and not pid_alive(h["pid"]):
+            p = f.stem
+            if h.get("mode") == "own" and lp.get(p, {}).get("owner") == f"agent/{h['owner']}": release_place(p, h["owner"], h.get("reservation"))
+            f.unlink(missing_ok=True); events.append(f"cleaned up {p} after {h['owner']}'s {h.get('what')} died")
+    for f in (RUN / "leases").glob("*.json"):                   # idle session locks lapse
+        l = read_json(f) or {}; p = f.stem
+        if lp.get(p, {}).get("owner") != f"agent/{l.get('owner')}": f.unlink(missing_ok=True); continue
+        if now() - l.get("last", 0) > l.get("idle", DEFAULT_IDLE) and flock_free(RUN / f"place-{p}.lock") and not held_path(p).exists():
+            release_place(p, l["owner"], l.get("reservation")); f.unlink(missing_ok=True)
+            (RUN / "lapsed").mkdir(parents=True, exist_ok=True)
+            lapsed_path(p, l["owner"]).write_text(f"idle for more than {fmt_dur(l.get('idle', DEFAULT_IDLE))}")
+            events.append(f"session lock on {p} by {l['owner']} lapsed (idle)")
+    for f in (RUN / "lapsed").glob("*"):
+        if now() - f.stat().st_mtime > LAPSED_TTL: f.unlink(missing_ok=True)
+    active = all_jobs() if a.boot else [j for j in (read_json(job_dir(int(m.name)) / "job.json") for m in (RUN / "active").glob("*")) if j]
+    for j in active:                                             # unfinished jobs whose process is gone
+        if j["state"] in ("waiting", "running") and (j.get("boot") != me or not pid_alive(j.get("pid", 0))):
+            j.update(state="interrupted", finished=now()); save_job(j); events.append(f"job {j['id']} interrupted")
+        elif j["state"] == "staging" and now() - j["submitted"] > 600:      # submit died while uploading
+            j.update(state="failed", finished=now()); save_job(j)
+        elif j["state"] == "queued" and a.boot:
+            save_job(j)                                          # re-index: the runner will start it
+    stamp = RUN / "pruned"                                       # prune old job dirs once a day
+    if not stamp.exists() or now() - stamp.stat().st_mtime > 86400:
+        stamp.touch()
+        for j in all_jobs():
+            if j["state"] in FINAL and now() - (j.get("finished") or now()) > JOB_KEEP_DAYS * 86400:
+                shutil.rmtree(job_dir(j["id"]), ignore_errors=True)
+    for e in events: print(e)
+    return 0
+
+# ---------------------------------------------------------------- argument parsing
+class Parser(argparse.ArgumentParser):
+    def error(self, message): raise Exit(EX_USAGE, f"{message} (bench help)")
+
+def build_parser():
+    P = Parser(prog="bench", add_help=False); sp = P.add_subparsers(dest="command")
+    def sub(name, fn, *args):
+        s = sp.add_parser(name, add_help=False); s.set_defaults(fn=fn)
+        for a in args: a(s)
+        return s
+    place = lambda s: s.add_argument("place")
+    wait = lambda s: s.add_argument("--wait", type=parse_dur, default=0.0)
+    js = lambda s: s.add_argument("--json", action="store_true")
+    job = lambda s: s.add_argument("job")
+    def cmd(s): s.add_argument("cmd", nargs=argparse.REMAINDER)
+    sub("list", cmd_list, js); sub("show", cmd_show, place, js); sub("env", cmd_env, place)
+    sub("lock", cmd_lock, wait, lambda s: s.add_argument("--idle", type=parse_dur, default=DEFAULT_IDLE), lambda s: s.add_argument("places", nargs="+"))
+    sub("unlock", cmd_unlock, lambda s: s.add_argument("places", nargs="+"))
+    sub("release", cmd_release, lambda s: s.add_argument("--force", action="store_true"), place)
+    sub("run", cmd_run, wait, lambda s: s.add_argument("--exclusive", action="store_true"), place, cmd)
+    sub("flash", cmd_flash, wait, place, lambda s: s.add_argument("file"), lambda s: s.add_argument("--addr"))
+    sub("reset", cmd_reset, wait, place)
+    sub("midi-send", cmd_midi_send, wait, place, lambda s: s.add_argument("file"))
+    sub("midi-dump", cmd_midi_dump, wait, place, lambda s: s.add_argument("seconds", type=seconds), lambda s: s.add_argument("out", nargs="?"))
+    sub("record", cmd_record, wait, place, lambda s: s.add_argument("seconds", type=seconds), lambda s: s.add_argument("out"), lambda s: s.add_argument("args", nargs=argparse.REMAINDER))
+    sub("play", cmd_play, wait, place, lambda s: s.add_argument("file"))
+    sub("analog-record", cmd_analog_record, wait, place, lambda s: s.add_argument("seconds", type=seconds), lambda s: s.add_argument("out"))
+    sub("loop", cmd_loop, wait, place, lambda s: s.add_argument("inp"), lambda s: s.add_argument("out"), lambda s: s.add_argument("usb", nargs="?"))
+    sub("put", cmd_put, lambda s: s.add_argument("dest", nargs="?"))
+    sub("get", cmd_get, lambda s: s.add_argument("--remove", action="store_true"), lambda s: s.add_argument("--job"), lambda s: s.add_argument("paths", nargs="+"))
+    sub("rm", cmd_rm, lambda s: s.add_argument("paths", nargs="+"))
+    sub("rescan", cmd_rescan, lambda s: s.add_argument("--probe", action="store_true"))
+    sub("submit", cmd_submit, lambda s: s.add_argument("--wait", type=parse_dur, default=math.inf), lambda s: s.add_argument("--name"),
+        lambda s: s.add_argument("--exclusive", action="store_true"), lambda s: s.add_argument("--files", action="store_true"), place, cmd)
+    sub("jobs", cmd_jobs, lambda s: s.add_argument("--all", action="store_true"), js)
+    sub("log", cmd_log, lambda s: s.add_argument("-f", "--follow", action="store_true"), job)
+    sub("wait", cmd_wait, job)
+    sub("cancel", cmd_cancel, lambda s: s.add_argument("--force", action="store_true"), job)
+    sub("fetch", cmd_fetch, job)
+    sub("job-exec", cmd_job_exec, job)
+    sub("reap", cmd_reap, lambda s: s.add_argument("--boot", action="store_true"))
+    return P
+
+def main(argv):
+    if not argv or argv[0] in ("help", "-h", "--help"): print(HELP, end=""); return 0
+    a = build_parser().parse_args(argv)
+    if getattr(a, "cmd", None) and a.cmd[:1] == ["--"]: a.cmd = a.cmd[1:]
+    if getattr(a, "args", None) and a.args[:1] == ["--"]: a.args = a.args[1:]
+    if not hasattr(a, "fn"): raise Exit(EX_USAGE, f"unknown command '{argv[0]}' (bench help)")
+    RUN.mkdir(parents=True, exist_ok=True)
+    def stop(*_): raise Exit(EX_CANCELLED, "stopped")       # clean up queue entries and locks on SIGTERM/SIGHUP
+    for sg in (signal.SIGTERM, signal.SIGHUP): signal.signal(sg, stop)
+    return a.fn(a)
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try: sys.exit(main(sys.argv[1:]))
+    except Exit as e:
+        if e.msg: print(f"bench: {e.msg}", file=sys.stderr)
+        sys.exit(e.code)
+    except KeyboardInterrupt: sys.exit(EX_CANCELLED)

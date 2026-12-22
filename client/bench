@@ -1,69 +1,111 @@
 #!/bin/bash
-# bench - Mac-side client for the HIL bench (Mac mini "bench", Debian + labgrid).
-# Agents: set BENCH_AGENT to a unique name per agent/session so locks show who holds what.
+# bench - client for a shared hardware-in-the-loop bench (runs `bench` on the bench host over ssh).
+# `bench help` prints the full command reference (from the bench, so it always matches what runs there).
 #
-#   bench list                              places (DUTs / SWD probes / scopes) and lock owners
-#   bench run [--wait S] PLACE -- CMD...    run CMD on bench while holding PLACE (env: HIL_MIDI HIL_ALSA HIL_OPENOCD HIL_WORK ...)
-#   bench lock|unlock PLACE                 hold a place across several commands
-#   bench release --force PLACE             break a stale lock
-#   bench flash PLACE LOCALFILE [--addr A]  copy + program via SWD (+verify, reset)
-#   bench reset PLACE
-#   bench midi-send PLACE LOCAL.syx
-#   bench midi-dump PLACE SECONDS           hex dump of MIDI received from the DUT
-#   bench record PLACE SECONDS LOCAL.wav    record DUT USB audio, copy back
-#   bench play PLACE LOCAL.wav              play into the DUT's analog input
-#   bench analog-record PLACE SECONDS LOCAL.wav   record the DUT's analog output
-#   bench loop PLACE IN.wav OUT.wav [USB.wav]     play IN through the DUT, record analog out (+USB audio)
-#   bench put LOCALFILE...                  copy to bench work dir (prints remote paths)
-#   bench get REMOTEFILE [LOCALDIR]
-#   bench rescan [--probe]                  re-discover devices (automatic on plug/unplug)
-#   bench ssh                               shell on bench as 'bench'
-# Exit codes: 75 = place busy (retry later or use --wait), 66 = unknown place, 64 = usage.
+#   BENCH_HOST   ssh destination (default bench@bench.local)
+#   BENCH_AGENT  your name for locks and jobs (required for anything that uses a device)
+#
+# Local files given to flash / midi-send / play / loop / submit -f are copied to the bench for the
+# command; outputs of record / analog-record / midi-dump / loop come back to the local paths you give.
 set -u
 HOST=${BENCH_HOST:-bench@bench.local}
-AGENT=${BENCH_AGENT:-$(whoami)@$(hostname -s)}
-AGENT=${AGENT//[^A-Za-z0-9_.@-]/_}
-WORK=/srv/hil/work/$AGENT
+UI_PORT=${BENCH_UI_PORT:-8010}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
-SCP=(scp -q -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR)
+export COPYFILE_DISABLE=1                 # keep macOS metadata (._*) out of tar streams
+IO=".io/$(date +%s)-$$-$RANDOM"           # per-invocation scratch dir inside your work dir on the bench
 
-rcmd() { printf 'HIL_AGENT=%q /usr/local/bin/hil %s' "$AGENT" "$(printf '%q ' "$@")"; }
-remote() { exec "${SSH[@]}" "$HOST" "$(rcmd "$@")"; }          # exec: killing this wrapper drops the ssh -> bench unlocks
-RPID=""; trap '[ -n "$RPID" ] && kill "$RPID" 2>/dev/null' EXIT INT TERM HUP
-remote_wait() { "${SSH[@]}" "$HOST" "$(rcmd "$@")" & RPID=$!; wait "$RPID"; local rc=$?; RPID=""; return $rc; }
-put() { "${SSH[@]}" "$HOST" "mkdir -p $(printf %q "$WORK")" && "${SCP[@]}" "$@" "$HOST:$WORK/" && for f in "$@"; do echo "$WORK/$(basename "$f")"; done; }
+die() { echo "bench: $2" >&2; exit "$1"; }
+REMOTE=${BENCH_REMOTE:-/usr/local/bin/hil}  # testing only: e.g. "env HIL_ROOT=/srv/hil/staging /path/to/hil"
+remote_cmd() { printf '%sexec %s %s' "${BENCH_AGENT:+HIL_AGENT=$(printf %q "$BENCH_AGENT") }" "$REMOTE" "$(printf '%q ' "$@")"; }
+
+# Run a bench command. Killing this client (Ctrl-C, kill, agent timeout) drops the connection, and
+# the bench stops an interactive command and releases its locks. Jobs (submit) are not affected.
+RPID=""
+trap '[ -n "$RPID" ] && kill "$RPID" 2>/dev/null; exit 130' INT TERM HUP
+r() {
+  "${SSH[@]}" "$HOST" "$(remote_cmd "$@")" <&0 & RPID=$!
+  wait "$RPID"; local rc=$?; RPID=""
+  [ "$rc" = 255 ] && { echo "bench: cannot reach $HOST over ssh" >&2; rc=69; }
+  return "$rc"
+}
+
+upload() {                                # upload FILE... into $IO
+  local a=() f
+  for f in "$@"; do [ -e "$f" ] || die 66 "no such file: $f"; a+=(-C "$(dirname "$f")" "$(basename "$f")"); done
+  tar -c "${a[@]}" | r put "$IO"
+}
+download() {                              # fetch $IO/<name of LOCAL-PATH> to LOCAL-PATH
+  local dir; dir=$(dirname "$1"); mkdir -p "$dir"
+  r get --remove "$IO/$(basename "$1")" | tar -x -C "$dir"
+}
+cleanup() { r rm "$IO" >/dev/null 2>&1 || true; }
+
+# split "[options] positionals [-- rest]"; options that take a value are listed in $1
+split_args() {
+  local valued=" $1 "; shift; OPTS=() POS=() REST=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; REST=("$@"); break ;;
+      -*) OPTS+=("$1"); if [[ "$valued" == *" $1 "* ]]; then OPTS+=("${2:-}"); shift; fi ;;
+      *) POS+=("$1") ;;
+    esac
+    shift
+  done
+}
+opts() { echo ${OPTS[@]+"${OPTS[@]}"}; }
 
 cmd=${1:-help}; shift || true
 case "$cmd" in
-  help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  put) put "$@" ;;
-  get) "${SCP[@]}" "$HOST:$1" "${2:-.}" ;;
-  ssh) exec "${SSH[@]/BatchMode=yes/BatchMode=no}" -t "$HOST" ;;
-  flash)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    place=$1 f=$2; shift 2
-    r=$(put "$f") || exit 1
-    remote flash ${w[@]+"${w[@]}"} "$place" "$r" "$@" ;;
-  midi-send)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    r=$(put "$2") || exit 1; remote midi-send ${w[@]+"${w[@]}"} "$1" "$r" ;;
-  record)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    place=$1 secs=$2 out=$3; shift 3
-    rf="$WORK/$(basename "$out")"
-    remote_wait record ${w[@]+"${w[@]}"} "$place" "$secs" "$rf" "$@" && "${SCP[@]}" "$HOST:$rf" "$out" ;;
-  play)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    r=$(put "$2") || exit 1; remote play ${w[@]+"${w[@]}"} "$1" "$r" ;;
-  analog-record)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    rf="$WORK/$(basename "$3")"
-    remote_wait analog-record ${w[@]+"${w[@]}"} "$1" "$2" "$rf" && "${SCP[@]}" "$HOST:$rf" "$3" ;;
-  loop)
-    w=(); [ "${1:-}" = --wait ] && { w=(--wait "$2"); shift 2; }
-    place=$1 in=$2 out=$3 usb=${4:-}
-    r=$(put "$in") || exit 1
-    ro="$WORK/$(basename "$out")"; ru=""; [ -n "$usb" ] && ru="$WORK/$(basename "$usb")"
-    remote_wait loop ${w[@]+"${w[@]}"} "$place" "$r" "$ro" ${ru:+"$ru"} && "${SCP[@]}" "$HOST:$ro" "$out" && { [ -z "$usb" ] || "${SCP[@]}" "$HOST:$ru" "$usb"; } ;;
-  *) remote "$cmd" "$@" ;;
+  help|-h|--help)
+    r help || sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ssh)
+    exec ssh -t -o LogLevel=ERROR "$HOST" ;;
+  ui)
+    echo "bench jobs web view: http://localhost:$UI_PORT  (Ctrl-C to close)" >&2
+    exec ssh -N -o ExitOnForwardFailure=yes -o LogLevel=ERROR -L "127.0.0.1:$UI_PORT:127.0.0.1:8010" "$HOST" ;;
+  put)
+    [ $# -gt 0 ] || die 64 "usage: bench put FILE..."
+    a=(); for f in "$@"; do [ -e "$f" ] || die 66 "no such file: $f"; a+=(-C "$(dirname "$f")" "$(basename "$f")"); done
+    tar -c "${a[@]}" | r put && for f in "$@"; do echo "\$HIL_WORK/$(basename "$f")"; done ;;
+  get)
+    [ $# -ge 1 ] || die 64 "usage: bench get PATH [DIR]"
+    mkdir -p "${2:-.}" && r get "$1" | tar -x -C "${2:-.}" ;;
+  fetch)
+    [ $# -ge 1 ] || die 64 "usage: bench fetch JOB [DIR]"
+    d=${2:-job-${1#\#}}; mkdir -p "$d" && r fetch "$1" | tar -x -C "$d" && echo "$d" ;;
+  flash|midi-send|play)                    # PLACE FILE ...
+    split_args "--wait --addr" "$@"
+    [ ${#POS[@]} -ge 2 ] || die 64 "usage: bench $cmd [--wait D] PLACE FILE"
+    upload "${POS[1]}" || exit
+    r "$cmd" $(opts) "${POS[0]}" "$IO/$(basename "${POS[1]}")"; rc=$?; cleanup; exit $rc ;;
+  record|analog-record|midi-dump)          # PLACE SECONDS OUT [-- args]
+    split_args "--wait" "$@"
+    [ ${#POS[@]} -ge 2 ] || die 64 "usage: bench $cmd [--wait D] PLACE SECONDS OUT (see bench help)"
+    if [ ${#POS[@]} -ge 3 ]; then
+      r "$cmd" $(opts) "${POS[0]}" "${POS[1]}" "$IO/$(basename "${POS[2]}")" ${REST[@]+-- "${REST[@]}"}; rc=$?
+      [ $rc = 0 ] && { download "${POS[2]}" || rc=$?; }
+      cleanup; exit $rc
+    fi
+    r "$cmd" $(opts) "${POS[@]}" ;;
+  loop)                                    # PLACE IN OUT [USB]
+    split_args "--wait" "$@"
+    [ ${#POS[@]} -ge 3 ] || die 64 "usage: bench loop [--wait D] PLACE IN.wav OUT.wav [USB.wav]"
+    upload "${POS[1]}" || exit
+    usb=(); [ ${#POS[@]} -ge 4 ] && usb=("$IO/$(basename "${POS[3]}")")
+    r loop $(opts) "${POS[0]}" "$IO/$(basename "${POS[1]}")" "$IO/$(basename "${POS[2]}")" ${usb[@]+"${usb[@]}"}; rc=$?
+    if [ $rc = 0 ]; then download "${POS[2]}" || rc=$?; [ ${#POS[@]} -ge 4 ] && { download "${POS[3]}" || rc=$?; }; fi
+    cleanup; exit $rc ;;
+  submit)                                  # [-f PATH]... [options] PLACE -- CMD...
+    files=(); args=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -f|--file) [ -e "${2:-}" ] || die 66 "no such file: ${2:-}"; files+=(-C "$(dirname "$2")" "$(basename "$2")"); shift 2 ;;
+        --) args+=("$@"); break ;;
+        *) args+=("$1"); shift ;;
+      esac
+    done
+    if [ ${#files[@]} -gt 0 ]; then tar -c "${files[@]}" | r submit --files "${args[@]}"
+    else r submit ${args[@]+"${args[@]}"} </dev/null; fi ;;
+  *)
+    r "$cmd" "$@" ;;
 esac

@@ -1,0 +1,11 @@
+{
+  "0123456789AB": {
+    "name": "wizard-a",
+    "notes": "knobs at noon; patch bank 1 is the test bank",
+    "analog": {
+      "out": "plughw:CARD=PCH,DEV=0",
+      "in": "plughw:CARD=PCH,DEV=0",
+      "desc": "DUT audio IN L/R <- bench line out; DUT audio OUT L/R -> bench line in"
+    }
+  }
+}

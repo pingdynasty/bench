@@ -1,0 +1,12 @@
+[Unit]
+Description=bench job runner (buildbot master; loopback only)
+After=network.target labgrid-coordinator.service hil-boot.service
+Wants=labgrid-coordinator.service
+[Service]
+User=bench
+WorkingDirectory=/srv/hil/buildbot
+ExecStart=/home/bench/buildbot-venv/bin/buildbot start --nodaemon /srv/hil/buildbot
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

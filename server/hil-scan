@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
 """hil-scan: discover DUTs + SWD probes on bench, pair probes to DUTs via STM32 UID,
 write /srv/hil/inventory.json and the labgrid exporter config, create labgrid places.
-Run as root (via hil-rescan.service). Never resets or halts targets (openocd examine + memory reads only)."""
-import json, os, re, subprocess, sys, time, pathlib, datetime, fcntl
+Run as root (via hil-rescan.service). Never resets or halts targets (openocd examine + memory reads only).
 
+Place names are stable per USB serial: a device keeps its name (and its lock) while it is in its
+bootloader, and when it is unplugged and plugged back in. The operator file /srv/hil/devices.json can
+set a name, notes and the analog wiring per serial:
+  {"317134533037": {"name": "wizard", "notes": "knobs at noon",
+                    "analog": {"out": "plughw:CARD=PCH,DEV=0", "in": "plughw:CARD=PCH,DEV=0", "desc": "..."}}}
+Options: --probe (re-read SWD targets), --restart (restart the exporter), --no-labgrid (inventory only)."""
+import json, os, pwd, re, subprocess, sys, time, pathlib, datetime, fcntl
+
+ROOT = pathlib.Path(os.environ.get("HIL_ROOT", "/srv/hil"))
 SYS = pathlib.Path("/sys/bus/usb/devices")
-INV = pathlib.Path("/srv/hil/inventory.json")
-WIRING = pathlib.Path("/srv/hil/wiring.json")   # static, hand-edited: analog connections keyed by DUT USB serial
-EXPORTER = pathlib.Path("/home/bench/labgrid/exporter.yaml")
+INV = ROOT / "inventory.json"
+DEVICES = ROOT / "devices.json"   # operator-edited, keyed by DUT USB serial: name, notes, analog
+WIRING = ROOT / "wiring.json"     # older analog-only file, still read if present
+NAMES = ROOT / "names.json"       # remembered place names (serial -> name, product)
+EXPORTER = pathlib.Path(os.environ.get("HIL_EXPORTER", "/home/bench/labgrid/exporter.yaml"))
 LGC = "/home/bench/labgrid-venv/bin/labgrid-client"
-LOCKDIR = pathlib.Path("/run/hil")
+LOCKDIR = pathlib.Path(os.environ.get("HIL_RUN", "/run/hil"))
+BOOT_PRODUCTS = {"OWL-BOOT"}      # bootloader product strings: keep the device's normal name
 
 DUT_IDS = {("1209", "dada"): "owl"}                     # vendor, product -> family
 STLINK_PIDS = {"3748", "374b", "374e", "374f", "3752", "3753", "3754"}
@@ -38,6 +49,32 @@ def probe_serial(raw):
 def owl_serial(uid):
     u0, u1, u2 = uid
     return f"{(u0 + u2) & 0xFFFFFFFF:08X}{u1 >> 16:04X}"
+
+def load(p, default):
+    try: return json.loads(p.read_text())
+    except (OSError, ValueError): return default
+
+def chown_bench(p):
+    if os.geteuid() == 0:
+        pw = pwd.getpwnam("bench"); os.chown(p, pw.pw_uid, pw.pw_gid)
+
+def slug(s): return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+def place_name(serial, product, family, devices, names):
+    """Operator name > remembered name > derived from the USB product. Bootloader keeps the old name."""
+    tail = serial[-4:].lower()
+    if devices.get(serial, {}).get("name"): return slug(devices[serial]["name"]), False
+    known = names.get(serial)
+    if product in BOOT_PRODUCTS:
+        return (known["name"] if known else f"{family}-{tail}"), True
+    if known and known.get("product") == product: return known["name"], False
+    names[serial] = {"name": f"{slug(product)}-{tail}", "product": product}
+    return names[serial]["name"], False
+
+def shared_resource(alsa):
+    """Bench-side audio device -> name of the shared place that serialises its users (e.g. audio-pch)."""
+    m = re.search(r"CARD=([A-Za-z0-9_]+)", alsa or "")
+    return f"audio-{m.group(1).lower()}" if m else None
 
 def place_lock_owner(place):
     r = subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", place, "show"], capture_output=True, text=True,
@@ -75,7 +112,9 @@ def read_target(serial):
 
 def main():
     force_probe = "--probe" in sys.argv
-    old = json.loads(INV.read_text()) if INV.exists() else {}
+    devices = load(DEVICES, {}); names = load(NAMES, {}); names_before = json.dumps(names, sort_keys=True)
+    for ser, w in load(WIRING, {}).items(): devices.setdefault(ser, {}).setdefault("analog", w)
+    old = load(INV, {})
     old_probes = {p["serial"]: p for p in old.get("probes", [])}
     duts, probes, scopes = [], [], []
     alsa = {}
@@ -95,11 +134,13 @@ def main():
         if (v, p) in DUT_IDS:
             props = udev_props(devnode); ser = rd(d / "serial"); prod = rd(d / "product")
             cardno, cardid = alsa.get(d.name, (None, None))
+            name, boot = place_name(ser, prod, DUT_IDS[(v, p)], devices, names)
             duts.append({"family": DUT_IDS[(v, p)], "product": prod, "serial": ser, "usb": d.name,
+                         "status": "bootloader" if boot else "ok",
                          "id_path": props.get("ID_PATH"), "alsa_card": cardid,
                          "alsa_dev": f"hw:CARD={cardid}" if cardid else None,
                          "midi": midi.get(cardno) if cardno else None,
-                         "place": f"{prod.lower()}-{ser[-4:].lower()}"})
+                         "place": name})
         elif v == "0483" and p in STLINK_PIDS:
             props = udev_props(devnode); ser = probe_serial(rd(d / "serial"))
             pr = {"type": "stlink", "serial": ser, "usb": d.name, "id_path": props.get("ID_PATH"),
@@ -114,10 +155,15 @@ def main():
             props = udev_props(devnode); ser = rd(d / "serial")
             scopes.append({"model": SCOPE_IDS[(v, p)], "serial": ser, "usb": d.name, "id_path": props.get("ID_PATH"),
                            "place": f"scope-{ser[-4:].lower()}"})
-    wiring = json.loads(WIRING.read_text()) if WIRING.exists() else {}
+    shared = {}
     for x in duts:
-        w = wiring.get(x["serial"])
-        if w: x["analog"] = w
+        dv = devices.get(x["serial"], {})
+        if dv.get("notes"): x["notes"] = dv["notes"]
+        if dv.get("analog"):
+            x["analog"] = dv["analog"]
+            res = sorted({r for r in (shared_resource(dv["analog"].get("out")), shared_resource(dv["analog"].get("in"))) if r})
+            x["shares"] = res
+            for r in res: shared.setdefault(r, {"place": r, "desc": f"bench audio {r[6:].upper()}", "users": []})["users"].append(x["place"])
     # pair probes -> DUTs by STM32 UID derived serial
     by_serial = {x["serial"]: x for x in duts}
     for pr in probes:
@@ -128,9 +174,14 @@ def main():
             pr["place"] = dut["place"]
         else:
             pr["place"] = f"swd-{pr['serial'][-4:].lower()}"   # probe on an unknown/other target
-    inv = {"updated": datetime.datetime.now().isoformat(timespec="seconds"), "duts": duts, "probes": probes, "scopes": scopes}
+    inv = {"updated": datetime.datetime.now().isoformat(timespec="seconds"), "duts": duts, "probes": probes,
+           "scopes": scopes, "shared": list(shared.values())}
     INV.parent.mkdir(parents=True, exist_ok=True)
-    INV.write_text(json.dumps(inv, indent=2)); os.chown(INV, 1001, 1001) if os.geteuid() == 0 else None
+    tmp = INV.with_name(INV.name + ".tmp"); tmp.write_text(json.dumps(inv, indent=2)); chown_bench(tmp); tmp.replace(INV)
+    if json.dumps(names, sort_keys=True) != names_before:
+        NAMES.write_text(json.dumps(names, indent=2)); chown_bench(NAMES)
+    if "--no-labgrid" in sys.argv:
+        print(json.dumps({"duts": [x["place"] for x in duts], "shared": list(shared)})); return
     # exporter config: one group per place
     lines = ["{# GENERATED by hil-scan - do not edit (rescan: hil rescan) #}"]
     groups = {}
@@ -151,12 +202,12 @@ def main():
     text = "\n".join(lines) + "\n"
     changed = not EXPORTER.exists() or EXPORTER.read_text() != text
     if changed:
-        EXPORTER.write_text(text); os.chown(EXPORTER, 1001, 1001)
+        EXPORTER.write_text(text); chown_bench(EXPORTER)
     env = {"LG_COORDINATOR": "127.0.0.1:20408", "PATH": "/usr/bin:/bin"}
     have = subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "places"], capture_output=True, text=True, env=env).stdout.split()
     if changed or "--restart" in sys.argv:
         subprocess.run(["systemctl", "restart", "labgrid-exporter"], check=False)
-    for name in groups:
+    for name in list(groups) + list(shared):
         if name not in have:
             subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", name, "create"], env=env, capture_output=True)
             subprocess.run(["/usr/sbin/runuser", "-u", "bench", "--", LGC, "-p", name, "add-match", f"bench/{name}/*"], env=env, capture_output=True)

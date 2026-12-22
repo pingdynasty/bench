@@ -1,0 +1,12 @@
+[Unit]
+Description=bench: release locks and mark jobs interrupted after a restart
+After=labgrid-coordinator.service systemd-tmpfiles-setup.service
+Requires=labgrid-coordinator.service
+Before=hil-buildbot.service
+[Service]
+Type=oneshot
+User=bench
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/local/bin/hil reap --boot
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=bench job runner (buildbot worker; runs jobs as bench)
+After=hil-buildbot.service
+Wants=hil-buildbot.service
+[Service]
+User=bench
+WorkingDirectory=/srv/hil/buildbot-worker
+ExecStart=/home/bench/buildbot-venv/bin/buildbot-worker start --nodaemon /srv/hil/buildbot-worker
+Restart=on-failure
+RestartSec=10
+# Stopping the worker ends running jobs; they are marked interrupted and never re-run automatically.
+KillMode=control-group
+TimeoutStopSec=90
+[Install]
+WantedBy=multi-user.target

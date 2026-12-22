@@ -1,0 +1,8 @@
+[Unit]
+Description=bench: periodic lock and job housekeeping
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
