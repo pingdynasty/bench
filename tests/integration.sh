@@ -15,14 +15,15 @@ ok() { if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((f
 has() { if grep -q -- "$3" <<<"$2"; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1: '$3' not in: $2"; fi; }
 
 # test places in the staging inventory and the coordinator
-for p in test-a test-b test-shared; do $LG -p $p create >/dev/null 2>&1; done
+for p in test-a test-b test-shared aa-test; do $LG -p $p create >/dev/null 2>&1; done
 python3 - <<EOF
 import json; p="$HIL_ROOT/inventory.json"
 try: inv = json.load(open(p))
 except Exception: inv = {"duts": [], "probes": [], "scopes": [], "shared": []}
-inv["shared"] = [s for s in inv.get("shared", []) if not s["place"].startswith("test-")] + [
+inv["shared"] = [s for s in inv.get("shared", []) if not s["place"].startswith("test-") and s["place"] != "aa-test"] + [
   {"place": "test-a", "desc": "test A"}, {"place": "test-b", "desc": "test B", "shares": ["test-shared"]},
-  {"place": "test-shared", "desc": "shared test resource"}]
+  {"place": "test-shared", "desc": "shared test resource"},
+  {"place": "aa-test", "desc": "sorts before slot-NN: catches jobs put on a virtual builder"}]
 json.dump(inv, open(p, "w"), indent=2)
 EOF
 
@@ -73,5 +74,9 @@ if [ "${1:-}" != --no-jobs ]; then
   out=$(H jobs --json | python3 -c "import json,sys; print(sorted(j['state'] for j in json.load(sys.stdin) if j['id'] in ($Ja,$Jb)))")
   ok "jobs on different places run in parallel" "$out" "['running', 'running']"
   H wait "$Ja" 2>/dev/null; H wait "$Jb" 2>/dev/null
+  Jv=$(HIL_AGENT=J H submit aa-test -- true 2>/dev/null); H wait "$Jv" 2>/dev/null   # creates virtual builder aa-test
+  Jw=$(HIL_AGENT=J H submit aa-test -- true 2>/dev/null)
+  ok "job never lands on a virtual builder" "$(python3 -c "import json; print(json.load(open('$HIL_ROOT/jobs/$Jw/job.json'))['slot'][:5])")" "slot-"
+  timeout 60 python3 "$HIL" wait "$Jw" 2>/dev/null; ok "second job on the same place starts" $? 0
 fi
 echo "# $pass passed, $fail failed"; [ "$fail" = 0 ]

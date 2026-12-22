@@ -60,6 +60,15 @@ def chown_bench(p):
 
 def slug(s): return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
 
+def canonical_serial(serial, product, known):
+    """Bootloaders may report a different USB serial (the OWL bootloader prefixes "M1"). Map it back to
+    the device's normal serial so its name, notes, wiring and probe pairing still apply."""
+    if product not in BOOT_PRODUCTS: return serial
+    for k in sorted(known, key=len, reverse=True):
+        if len(k) >= 8 and serial != k and serial.endswith(k): return k
+    m = re.fullmatch(r"M\d([0-9A-F]{12})", serial)
+    return m.group(1) if m else serial
+
 def place_name(serial, product, family, devices, names):
     """Operator name > remembered name > derived from the USB product. Bootloader keeps the old name."""
     tail = serial[-4:].lower()
@@ -132,10 +141,12 @@ def main():
         if not v: continue
         devnode = f"/dev/bus/usb/{int(rd(d/'busnum')):03d}/{int(rd(d/'devnum')):03d}"
         if (v, p) in DUT_IDS:
-            props = udev_props(devnode); ser = rd(d / "serial"); prod = rd(d / "product")
+            props = udev_props(devnode); raw = rd(d / "serial"); prod = rd(d / "product")
+            ser = canonical_serial(raw, prod, set(names) | set(devices))
             cardno, cardid = alsa.get(d.name, (None, None))
             name, boot = place_name(ser, prod, DUT_IDS[(v, p)], devices, names)
             duts.append({"family": DUT_IDS[(v, p)], "product": prod, "serial": ser, "usb": d.name,
+                         **({"usb_serial": raw} if raw != ser else {}),
                          "status": "bootloader" if boot else "ok",
                          "id_path": props.get("ID_PATH"), "alsa_card": cardid,
                          "alsa_dev": f"hw:CARD={cardid}" if cardid else None,

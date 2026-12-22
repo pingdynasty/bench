@@ -624,8 +624,13 @@ def cmd_submit(a):
     print(f"job {jid} queued for {','.join(names)} (bench log -f {jid} | bench wait {jid} | bench cancel {jid})", file=sys.stderr)
     return 0
 
+def is_slot(b):
+    """A real runner slot. Virtual builders (the per-place view) inherit the slot's tags, so match the
+    name and exclude Buildbot's _virtual_ tag; a build forced onto a virtual builder never starts."""
+    return bool(re.fullmatch(r"slot-\d+", b.get("name", ""))) and "_virtual_" not in (b.get("tags") or [])
+
 def slot_builders():
-    return [b for b in buildbot("GET", "builders?field=builderid&field=name&field=tags")["builders"] if "slot" in (b.get("tags") or [])]
+    return [b for b in buildbot("GET", "builders?field=builderid&field=name&field=tags")["builders"] if is_slot(b)]
 
 def start_job(job, builderid=None):
     """Hand a queued job to the runner (again, after a restart: the runner's database is in RAM)."""
@@ -768,6 +773,15 @@ def cmd_reap(a):
             j.update(state="failed", finished=now()); save_job(j)
         elif j["state"] == "queued" and a.boot:
             save_job(j)                                          # re-index; re-queued below once the runner is up
+        elif j["state"] == "queued" and not re.fullmatch(r"slot-\d+", j.get("slot") or "") and now() - j["submitted"] > 60:
+            try:                                                 # put on a non-slot builder (pre-fix bug): move it
+                if j.get("buildrequest") and j.get("runner_boot") == me:
+                    buildbot("POST", f"buildrequests/{j['buildrequest']}", {"jsonrpc": "2.0", "method": "cancel", "id": 1, "params": {"reason": "moved to a runner slot"}})
+                busy = {x.get("slot") for x in active if x["state"] not in FINAL}
+                slots = slot_builders(); free = [b for b in slots if b["name"] not in busy] or slots
+                j["slot"] = free[0]["name"]; save_job(j); start_job(j, free[0]["builderid"])
+                events.append(f"job {j['id']} moved to {j['slot']}")
+            except Exit: pass
         elif j["state"] == "queued" and j.get("runner_boot") != me:
             try: start_job(j); events.append(f"job {j['id']} re-queued after a restart")
             except Exit: pass                                    # runner not up yet; next round
