@@ -606,7 +606,7 @@ def cmd_rescan(a):
 def cmd_submit(a):
     agent = agent_name(); names = split_places(a.place); expand(names)
     if not a.cmd: die(EX_USAGE, "missing command after --")
-    slots = [b for b in buildbot("GET", "builders?field=builderid&field=name&field=tags")["builders"] if "slot" in (b.get("tags") or [])]
+    slots = slot_builders()
     if not slots: die(EX_UNAVAILABLE, "the job runner has no slots configured")
     job, bid = new_job({"name": a.name, "agent": agent, "places": names, "exclusive": a.exclusive, "cmd": a.cmd,
                         "wait": None if a.wait == math.inf else a.wait, "state": "staging", "submitted": now(), "exit": None}, slots)
@@ -615,11 +615,7 @@ def cmd_submit(a):
         if a.files:
             with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as t: t.extractall(w, filter="data")
         job["state"] = "queued"; save_job(job)
-        r = buildbot("POST", "forceschedulers/submit", {"jsonrpc": "2.0", "method": "force", "id": 1, "params": {
-            "builderid": str(bid), "job": str(jid), "agent": agent, "virtual_builder_name": ",".join(names),
-            "reason": f"job {jid} by {agent}" + (f": {a.name}" if a.name else ""), "owner": agent}})
-        if "error" in r: die(EX_UNAVAILABLE, f"job runner refused job {jid}: {r['error'].get('message')}")
-        job["buildrequest"] = list(r["result"][1].values())[0]; save_job(job)
+        start_job(job, bid)
     except (Exit, tarfile.TarError, OSError) as e:
         job.update(state="failed", exit=EX_UNAVAILABLE, finished=now()); save_job(job)
         if isinstance(e, Exit): raise
@@ -627,6 +623,20 @@ def cmd_submit(a):
     print(jid)
     print(f"job {jid} queued for {','.join(names)} (bench log -f {jid} | bench wait {jid} | bench cancel {jid})", file=sys.stderr)
     return 0
+
+def slot_builders():
+    return [b for b in buildbot("GET", "builders?field=builderid&field=name&field=tags")["builders"] if "slot" in (b.get("tags") or [])]
+
+def start_job(job, builderid=None):
+    """Hand a queued job to the runner (again, after a restart: the runner's database is in RAM)."""
+    if builderid is None:
+        builderid = next((b["builderid"] for b in slot_builders() if b["name"] == job.get("slot")), None)
+        if builderid is None: die(EX_UNAVAILABLE, f"job runner has no slot {job.get('slot')}")
+    r = buildbot("POST", "forceschedulers/submit", {"jsonrpc": "2.0", "method": "force", "id": 1, "params": {
+        "builderid": str(builderid), "job": str(job["id"]), "agent": job["agent"], "virtual_builder_name": ",".join(job["places"]),
+        "reason": f"job {job['id']} by {job['agent']}" + (f": {job['name']}" if job.get("name") else ""), "owner": job["agent"]}})
+    if "error" in r: die(EX_UNAVAILABLE, f"job runner refused job {job['id']}: {r['error'].get('message')}")
+    job.update(buildrequest=list(r["result"][1].values())[0], runner_boot=boot_id()); save_job(job)
 
 def cmd_job_exec(a):
     """Run by the job runner (buildbot worker). Never re-runs a job: a retry after a restart is marked interrupted."""
@@ -705,7 +715,7 @@ def cmd_cancel(a):
     agent = agent_name(); job = load_job(a.job)
     if job["agent"] != agent and not a.force: die(EX_NOPERM, f"job {job['id']} belongs to {job['agent']} (use --force if you are the operator)")
     if job["state"] in FINAL: print(f"job {job['id']} already {job['state']}"); return 0
-    if job["state"] == "queued" and job.get("buildrequest"):
+    if job["state"] == "queued" and job.get("buildrequest") and job.get("runner_boot") == boot_id():
         buildbot("POST", f"buildrequests/{job['buildrequest']}", {"jsonrpc": "2.0", "method": "cancel", "id": 1, "params": {"reason": f"cancelled by {agent}"}})
         job = load_job(a.job)
         if job["state"] == "queued": job.update(state="cancelled", finished=now(), exit=EX_CANCELLED); save_job(job)
@@ -757,7 +767,10 @@ def cmd_reap(a):
         elif j["state"] == "staging" and now() - j["submitted"] > 600:      # submit died while uploading
             j.update(state="failed", finished=now()); save_job(j)
         elif j["state"] == "queued" and a.boot:
-            save_job(j)                                          # re-index: the runner will start it
+            save_job(j)                                          # re-index; re-queued below once the runner is up
+        elif j["state"] == "queued" and j.get("runner_boot") != me:
+            try: start_job(j); events.append(f"job {j['id']} re-queued after a restart")
+            except Exit: pass                                    # runner not up yet; next round
     stamp = RUN / "pruned"                                       # prune old job dirs once a day
     if not stamp.exists() or now() - stamp.stat().st_mtime > 86400:
         stamp.touch()

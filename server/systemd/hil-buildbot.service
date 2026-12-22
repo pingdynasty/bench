@@ -5,6 +5,9 @@ Wants=labgrid-coordinator.service
 [Service]
 User=bench
 WorkingDirectory=/srv/hil/buildbot
+# the database lives in /run (see master.cfg); create it on every start
+ExecStartPre=/bin/mkdir -p /run/hil/buildbot
+ExecStartPre=/home/bench/buildbot-venv/bin/buildbot upgrade-master /srv/hil/buildbot
 ExecStart=/home/bench/buildbot-venv/bin/buildbot start --nodaemon /srv/hil/buildbot
 Restart=on-failure
 RestartSec=10

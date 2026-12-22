@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 U=bench
 H=$(getent passwd "$U" | cut -d: -f6)
 [ -n "$H" ] || { echo "install.sh: create the '$U' account first (see README)" >&2; exit 1; }
-as_bench() { runuser -u "$U" -- "$@"; }
+as_bench() { (cd / && runuser -u "$U" -- "$@"); }   # cd /: bench may not read the checkout dir
 
 # Python environments owned by the service account (pinned versions)
 [ -x "$H/labgrid-venv/bin/labgrid-client" ] || { as_bench python3 -m venv "$H/labgrid-venv"; as_bench "$H/labgrid-venv/bin/pip" install -q 'labgrid==26.1'; }
@@ -34,7 +34,7 @@ if [ ! -f /srv/hil/buildbot-worker/buildbot.tac ]; then
   as_bench "$H/buildbot-venv/bin/buildbot-worker" create-worker -q /srv/hil/buildbot-worker 127.0.0.1:9989 bench "$(cat /srv/hil/buildbot/worker.secret)"
 fi
 as_bench "$H/buildbot-venv/bin/buildbot" checkconfig /srv/hil/buildbot >/dev/null
-as_bench "$H/buildbot-venv/bin/buildbot" upgrade-master /srv/hil/buildbot >/dev/null
+rm -f /srv/hil/buildbot/state.sqlite          # database now lives in /run (see master.cfg)
 
 # operator device file (names, notes, analog wiring); migrate the older wiring.json once
 if [ ! -s /srv/hil/devices.json ]; then
