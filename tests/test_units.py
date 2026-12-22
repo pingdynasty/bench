@@ -47,6 +47,17 @@ class Naming(unittest.TestCase):
     def test_new_product_renames(self):
         names = {"S0001": {"name": "owl-wizard-0001", "product": "OWL-WIZARD"}}
         self.assertEqual(scan.place_name("S0001", "OWL-GENIUS", "owl", {}, names)[0], "owl-genius-0001")
+    def test_bootloader_serial_prefix(self):
+        names = {"317134533037": {"name": "owl-wizard-3037", "product": "OWL-WIZARD"}}
+        ser = scan.canonical_serial("M1317134533037", "OWL-BOOT", set(names))
+        self.assertEqual(ser, "317134533037")
+        self.assertEqual(scan.place_name(ser, "OWL-BOOT", "owl", {}, names), ("owl-wizard-3037", True))
+        self.assertEqual(scan.canonical_serial("M1ABCDEF012345", "OWL-BOOT", set()), "ABCDEF012345")
+        self.assertEqual(scan.canonical_serial("M1317134533037", "OWL-WIZARD", set(names)), "M1317134533037")
+    def test_virtual_builders_are_not_slots(self):
+        self.assertTrue(hil.is_slot({"name": "slot-01", "tags": ["slot"]}))
+        self.assertFalse(hil.is_slot({"name": "owl-wizard-3037", "tags": ["slot", "_virtual_"]}))
+        self.assertFalse(hil.is_slot({"name": "slot-02", "tags": ["slot", "_virtual_"]}))
     def test_shared_resource(self):
         self.assertEqual(scan.shared_resource("plughw:CARD=PCH,DEV=0"), "audio-pch")
         self.assertIsNone(scan.shared_resource(None))
