@@ -168,6 +168,9 @@ These apply to people and agents; the skill carries the agent version.
   (e.g. CleanDigital on OWL3, BucketLite on OWL2) and read the status before the next row.
 - Compare like with like: same build, same block size, same firmware. When a figure moves, A/B the
   old and new builds on the same device before blaming the device.
+- In an A/B, check that the two builds are the same design, not only different library trees. To
+  isolate a library change, also build the old patch source against the new libraries.
+- A bigger image isn't a heavier one: diff the symbols (`nm --size-sort`) before guessing.
 - The firmware pulls parameters back to the physical knob positions, so a MIDI CC setting doesn't
   stick on a device with knobs. Send "by hand" sweeps as CC streams, and note the knob positions.
 

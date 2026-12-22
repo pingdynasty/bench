@@ -71,6 +71,9 @@ below vol 0.5 to avoid clipping a DUT input fed from a 0 dB line out.
   a device with knobs: send sweeps as CC streams and note the knob positions.
 - Compare like with like (build, block size, firmware). When a figure moves, A/B old and new builds
   on the same device before blaming the device. Restore the device's block size at the end.
+- In an A/B, check that the two builds are the same design, not only different library trees. To
+  isolate a library change, also build the old patch source against the new libraries.
+- A bigger image isn't a heavier one: diff the symbols (`nm --size-sort`) before guessing.
 - Use `CONFIG=Release` for OwlProgram builds: Debug test builds overflow PATCHRAM.
 
 ## Recovery
