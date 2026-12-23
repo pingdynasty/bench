@@ -60,7 +60,7 @@ bench rescan [--probe]                       bench help
 ```
 Local input files are uploaded for the command; outputs come back to the local paths you give.
 Tools on the bench for `bench run` and jobs: openocd, probe-rs (cargo-flash, cargo-embed), st-flash,
-FirmwareSender, amidi, arecord/aplay, sox, sigrok-cli, python3 with mido/rtmidi, jq. Run probe tools
+FirmwareSender, dfu-util (`-d 0483:df11`), amidi, arecord/aplay, sox, sigrok-cli, python3 with mido/rtmidi, jq. Run probe tools
 inside `bench run PLACE` (or a job) so the place is locked; `probe-rs list` shows the probe's
 serial in probe-rs' own format.
 Inside `bench run`/jobs: HIL_PLACE HIL_SERIAL HIL_MIDI HIL_ALSA HIL_ANALOG_OUT HIL_ANALOG_IN HIL_OPENOCD

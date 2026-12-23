@@ -121,7 +121,7 @@ Packages:
 ```
 sudo apt install openssh-server python3 python3-venv git jq \
   openocd stlink-tools sigrok-cli uhubctl \
-  alsa-utils sox python3-mido python3-rtmidi \
+  alsa-utils sox python3-mido python3-rtmidi dfu-util \
   docker.io docker-cli docker-compose        # optional: containerised agent workloads
 ```
 Device tools for agents (installed by hand; `bench run` and jobs use them):
@@ -137,6 +137,12 @@ Device tools for agents (installed by hand; `bench run` and jobs use them):
   are not needed: amidi covers sending and receiving.
 - Debian's `stlink-tools` udev rules make ST-Links world-writable (`MODE:="0666"`). Mask them with
   copies of the same name in `/etc/udev/rules.d/` that set `MODE="0660", GROUP="plugdev"`.
+- **dfu-util** from Debian, plus `/etc/udev/rules.d/70-stm32-dfu.rules` giving plugdev the STM32
+  ROM DFU bootloader:
+  `SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", MODE="0660", GROUP="plugdev"`.
+  Debian's own rule only tags it `uaccess`, which covers a logged-in desk user, not a service
+  account. Pass `-d 0483:df11` (and `-S SERIAL` with several devices): other DFU-capable USB
+  devices, such as a Mac's built-in Bluetooth, also show in `dfu-util -l`.
 
 `install.sh` puts labgrid 26.1 into `~bench/labgrid-venv`, and Buildbot 4.3.0 (master, worker, web
 view) into `~bench/buildbot-venv`, both with pip. Footprint when idle: about 130 MB RAM and next to
